@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MusicBot Dashboard</title>
+<style>
+  :root { --bg:#111318; --panel:#1a1d24; --panel2:#22262f; --line:#2d323d; --text:#e6e8ec; --muted:#9aa1ad; --accent:#5865f2; --ok:#3ba55d; --bad:#ed4245; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:12px 20px; background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header img { width:32px; height:32px; border-radius:50%; }
+  header .name { font-weight:600; }
+  header .dot { width:9px; height:9px; border-radius:50%; background:var(--bad); }
+  header .dot.on { background:var(--ok); }
+  nav { display:flex; gap:4px; margin-left:auto; flex-wrap:wrap; }
+  nav button { background:none; border:0; color:var(--muted); padding:7px 12px; border-radius:6px; cursor:pointer; font:inherit; }
+  nav button.active, nav button:hover { background:var(--panel2); color:var(--text); }
+  main { max-width:1100px; margin:0 auto; padding:20px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .card h2 { margin:0 0 12px; font-size:16px; }
+  .card h3 { margin:16px 0 8px; font-size:14px; color:var(--muted); font-weight:600; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:12px 16px; }
+  label { display:flex; flex-direction:column; gap:4px; color:var(--muted); font-size:12px; }
+  label.check { flex-direction:row; align-items:center; gap:8px; color:var(--text); font-size:14px; }
+  input, select, textarea { background:var(--panel2); border:1px solid var(--line); color:var(--text); border-radius:6px; padding:8px 10px; font:inherit; }
+  textarea { width:100%; min-height:260px; font-family:ui-monospace,Menlo,monospace; font-size:13px; }
+  input:focus, select:focus, textarea:focus { outline:2px solid var(--accent); border-color:transparent; }
+  button.btn { background:var(--panel2); border:1px solid var(--line); color:var(--text); border-radius:6px; padding:8px 14px; cursor:pointer; font:inherit; }
+  button.btn:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); }
+  button.danger { color:#fff; background:var(--bad); border-color:var(--bad); }
+  .muted { color:var(--muted); }
+  .np { display:flex; gap:14px; align-items:center; }
+  .np img { width:120px; height:68px; object-fit:cover; border-radius:6px; background:var(--panel2); }
+  .np .title { font-weight:600; font-size:15px; }
+  .bar { height:6px; background:var(--panel2); border-radius:3px; overflow:hidden; margin:8px 0 4px; cursor:pointer; }
+  .bar > div { height:100%; background:var(--accent); }
+  table { width:100%; border-collapse:collapse; }
+  td { padding:6px 4px; border-top:1px solid var(--line); vertical-align:middle; }
+  td.num { width:32px; color:var(--muted); }
+  td.act { width:90px; text-align:right; white-space:nowrap; }
+  td.act button { background:none; border:0; color:var(--muted); cursor:pointer; font-size:15px; }
+  td.act button:hover { color:var(--text); }
+  a { color:#8ea1ff; text-decoration:none; }
+  .results div { display:flex; gap:10px; align-items:center; padding:6px 0; border-top:1px solid var(--line); }
+  .results img { width:64px; height:36px; object-fit:cover; border-radius:4px; }
+  .results .t { flex:1; }
+  pre.log { background:#0b0c10; padding:12px; border-radius:8px; max-height:600px; overflow:auto; font-size:12px; white-space:pre-wrap; }
+  #toast { position:fixed; bottom:20px; right:20px; background:var(--panel2); border:1px solid var(--line); padding:10px 14px; border-radius:8px; display:none; max-width:420px; }
+  #login { max-width:340px; margin:12vh auto; }
+  .hidden { display:none !important; }
+  .pill { font-size:11px; padding:2px 8px; border-radius:10px; background:var(--panel2); color:var(--muted); }
+</style>
+</head>
+<body>
+<div id="login" class="card hidden">
+  <h2>🎶 MusicBot Dashboard</h2>
+  <p class="muted">Passwort steht in <code>config.toml</code> unter <code>[web]</code> bzw. wurde bei der Installation angezeigt.</p>
+  <form onsubmit="doLogin(event)" class="row">
+    <input id="pw" type="password" placeholder="Passwort" autofocus style="flex:1">
+    <button class="btn primary">Anmelden</button>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <img id="avatar" alt="">
+  <span class="dot" id="dot"></span>
+  <span class="name" id="botname">MusicBot</span>
+  <select id="guildSel" onchange="selectGuild(this.value)"></select>
+  <nav>
+    <button data-tab="player" class="active">Player</button>
+    <button data-tab="server">Server</button>
+    <button data-tab="bot">Bot</button>
+    <button data-tab="playlists">Playlists</button>
+    <button data-tab="youtube">YouTube</button>
+    <button data-tab="logs">Logs</button>
+  </nav>
+</header>
+<main>
+  <!-- PLAYER -->
+  <section id="tab-player">
+    <div class="card">
+      <h2>Jetzt läuft</h2>
+      <div id="nowplaying" class="muted">Nichts.</div>
+    </div>
+    <div class="card">
+      <h2>Abspielen</h2>
+      <div class="row">
+        <input id="playQuery" placeholder="YouTube-Link, Playlist-Link oder Suchbegriff" style="flex:1;min-width:260px" onkeydown="if(event.key==='Enter')playNow()">
+        <select id="playChannel" title="Sprachkanal"></select>
+        <button class="btn primary" onclick="playNow()">▶ Abspielen</button>
+        <button class="btn" onclick="playNow(true)">Als Nächstes</button>
+        <button class="btn" onclick="doSearch()">🔎 Suchen</button>
+      </div>
+      <div id="results" class="results"></div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Warteschlange <span id="qinfo" class="pill"></span></h2>
+        <div class="row"><button class="btn" onclick="ctl('shuffle')">🔀 Mischen</button><button class="btn" onclick="if(confirm('Queue leeren?'))ctl('clear')">Leeren</button></div></div>
+      <table id="queue"></table>
+    </div>
+  </section>
+
+  <!-- SERVER -->
+  <section id="tab-server" class="hidden">
+    <div class="card">
+      <h2>Server-Einstellungen</h2>
+      <div class="grid">
+        <label>Textkanal für Befehle<select id="s_tc"></select></label>
+        <label>Sprachkanal für Musik<select id="s_vc"></select></label>
+        <label>DJ-Rolle<select id="s_dj"></select></label>
+        <label>Standard-Playlist (Autoplay)<select id="s_pl"></select></label>
+        <label>Wiederholen<select id="s_rep"><option value="OFF">Aus</option><option value="ALL">Alle</option><option value="SINGLE">Einzeln</option></select></label>
+        <label>Queue-Typ<select id="s_qt"><option value="FAIR">Fair (abwechselnd pro Nutzer)</option><option value="LINEAR">Linear</option></select></label>
+        <label>Skip-Quote in % (leer = global)<input id="s_skip" type="number" min="0" max="100"></label>
+        <label>Lautstärke (0–150)<input id="s_vol" type="number" min="0" max="150"></label>
+      </div>
+      <p><button class="btn primary" onclick="saveServer()">Speichern</button></p>
+    </div>
+  </section>
+
+  <!-- BOT -->
+  <section id="tab-bot" class="hidden">
+    <div class="card">
+      <h2>Bot-Einstellungen</h2>
+      <div class="grid">
+        <label>Neuer Bot-Token (leer = unverändert)<input id="c_token" type="password" placeholder="•••••• (gesetzt)"></label>
+        <label>Owner-ID (0 = automatisch)<input id="c_owner"></label>
+        <label>Aktivität (z.B. „Listening to Musik“, DEFAULT, NONE)<input id="c_game"></label>
+        <label>Status<select id="c_status"><option>ONLINE</option><option>IDLE</option><option>DND</option><option>INVISIBLE</option></select></label>
+        <label>Max. Tracklänge in Sekunden (0 = unbegrenzt)<input id="c_maxtime" type="number"></label>
+        <label>Max. YouTube-Playlist-Seiten (je 100 Tracks)<input id="c_maxpages" type="number" min="1"></label>
+        <label>Globale Skip-Quote (0–1)<input id="c_skipratio" type="number" step="0.05" min="0" max="1"></label>
+        <label>Allein im Kanal → Stop nach Sekunden (0 = nie)<input id="c_alone" type="number"></label>
+        <label>Playlist-Ordner<input id="c_plfolder"></label>
+        <label>Emoji Erfolg<input id="c_success"></label>
+        <label>Emoji Warnung<input id="c_warning"></label>
+        <label>Emoji Fehler<input id="c_error"></label>
+        <label>Emoji Laden<input id="c_loading"></label>
+        <label>Emoji Suchen<input id="c_searching"></label>
+        <label>Log-Level<select id="c_loglevel"><option>error</option><option>warn</option><option>info</option><option>debug</option><option>trace</option></select></label>
+      </div>
+      <h3>Optionen</h3>
+      <div class="grid">
+        <label class="check"><input type="checkbox" id="c_stay"> Im Kanal bleiben, wenn die Queue leer ist</label>
+        <label class="check"><input type="checkbox" id="c_songinstatus"> Aktuellen Song im Status zeigen</label>
+        <label class="check"><input type="checkbox" id="c_npimages"> Thumbnails in „Now Playing“</label>
+        <label class="check"><input type="checkbox" id="c_updates"> yt-dlp täglich aktualisieren (Owner per DM informieren)</label>
+        <label class="check"><input type="checkbox" id="c_eval"> /eval erlauben (gefährlich!)</label>
+      </div>
+      <h3>Dashboard</h3>
+      <div class="grid">
+        <label>Port<input id="c_port" type="number"></label>
+        <label>Neues Passwort (leer = unverändert)<input id="c_password" type="password"></label>
+      </div>
+      <p class="row"><button class="btn primary" onclick="saveConfig()">Speichern</button>
+        <button class="btn" onclick="restart()">Bot neu starten</button></p>
+    </div>
+    <div class="card">
+      <h2>Update</h2>
+      <p class="muted">Installierte Version: <b id="curVersion">–</b>. Lade hier eine neue Release-ZIP hoch
+        (<code>MusicBot-vX.Y.Z.zip</code>). Einstellungen, Token, Playlists und Cookies bleiben erhalten; der Bot startet danach automatisch neu.</p>
+      <p class="row"><input type="file" id="updFile" accept=".zip"><button class="btn primary" onclick="uploadUpdate()">⬆ Update installieren</button></p>
+      <div id="updStatus" class="muted"></div>
+    </div>
+  </section>
+
+  <!-- PLAYLISTS -->
+  <section id="tab-playlists" class="hidden">
+    <div class="card">
+      <h2>Playlists</h2>
+      <p class="muted">Eine Zeile pro Song (Link oder Suchbegriff). <code>#shuffle</code> mischt, Zeilen mit <code>#</code> sind Kommentare.</p>
+      <div class="row">
+        <select id="plSel" onchange="loadPlaylist(this.value)"></select>
+        <input id="plNew" placeholder="Neue Playlist">
+        <button class="btn" onclick="newPlaylist()">Anlegen</button>
+        <button class="btn danger" onclick="deletePlaylist()">Löschen</button>
+      </div>
+      <p><textarea id="plText"></textarea></p>
+      <button class="btn primary" onclick="savePlaylist()">Speichern</button>
+    </div>
+  </section>
+
+  <!-- YOUTUBE -->
+  <section id="tab-youtube" class="hidden">
+    <div class="card">
+      <h2>YouTube / yt-dlp</h2>
+      <div id="ytinfo" class="muted">…</div>
+      <p class="row"><button class="btn" onclick="ytUpdate()">yt-dlp jetzt aktualisieren</button></p>
+      <pre id="ytout" class="log hidden"></pre>
+      <h3>Zusätzliche yt-dlp-Argumente (eins pro Zeile)</h3>
+      <textarea id="ytargs" style="min-height:90px" placeholder="--extractor-args&#10;youtube:player_client=default,web_safari"></textarea>
+      <label style="max-width:200px">Anzahl Suchergebnisse bei /search (1–5)<input id="ytcount" type="number" min="1" max="5"></label>
+      <p><button class="btn primary" onclick="saveYt()">Speichern</button></p>
+    </div>
+    <div class="card">
+      <h2>Cookies (gegen „Sign in to confirm you're not a bot“)</h2>
+      <p class="muted">Server-IPs werden von YouTube oft blockiert. Exportiere die Cookies eines (Zweit-)Google-Kontos mit einer Browser-Erweiterung wie „Get cookies.txt LOCALLY“ (Netscape-Format) und lade sie hier hoch.</p>
+      <div id="cookieinfo" class="muted"></div>
+      <p class="row"><input type="file" id="cookieFile" accept=".txt"><button class="btn primary" onclick="uploadCookies()">Hochladen</button><button class="btn danger" onclick="deleteCookies()">Entfernen</button></p>
+    </div>
+  </section>
+
+  <!-- LOGS -->
+  <section id="tab-logs" class="hidden">
+    <div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Logs</h2><button class="btn" onclick="loadLogs()">Aktualisieren</button></div>
+      <pre id="logs" class="log"></pre></div>
+  </section>
+</main>
+</div>
+<div id="toast"></div>
+
+<script>
+let state = null, guildId = localStorage.getItem('guild') || null, cfg = null, tab = 'player';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = ms => { if (ms == null) return 'LIVE'; let s = Math.round(ms/1000), h = Math.floor(s/3600); s %= 3600; const m = Math.floor(s/60); s %= 60;
+  return (h ? h + ':' : '') + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0'); };
+function toast(msg, bad) { const t = $('toast'); t.textContent = msg; t.style.borderColor = bad ? 'var(--bad)' : 'var(--line)'; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 4000); }
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body });
+  if (r.status === 401) { showLogin(); throw new Error('Nicht angemeldet'); }
+  if (!r.ok) { const t = await r.text(); throw new Error(t || r.statusText); }
+  return r.json();
+}
+function showLogin() { $('login').classList.remove('hidden'); $('app').classList.add('hidden'); }
+async function doLogin(e) { e.preventDefault();
+  const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('pw').value }) });
+  if (!r.ok) return toast('Falsches Passwort', true);
+  $('login').classList.add('hidden'); $('app').classList.remove('hidden'); refresh(); loadConfig(); }
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  tab = b.dataset.tab; document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('main section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
+  if (tab === 'logs') loadLogs(); if (tab === 'youtube') loadYt(); if (tab === 'playlists') loadPlaylists(); if (tab === 'bot') loadConfig(); if (tab === 'server') fillServer();
+});
+
+const guild = () => state?.guilds.find(g => g.id === guildId);
+function selectGuild(id) { guildId = id; localStorage.setItem('guild', id); render(); fillServer(); }
+
+async function refresh() {
+  try { state = await api('/api/status'); } catch (e) { return; }
+  $('app').classList.remove('hidden'); $('login').classList.add('hidden');
+  $('dot').classList.toggle('on', state.connected);
+  $('curVersion').textContent = state.version;
+  if (state.user) { $('botname').textContent = state.user.name; $('avatar').src = state.user.avatar; }
+  else $('botname').textContent = 'Nicht mit Discord verbunden (Token prüfen)';
+  if (!guild() && state.guilds.length) guildId = state.guilds[0].id;
+  $('guildSel').innerHTML = state.guilds.map(g => `<option value="${g.id}" ${g.id === guildId ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+  render();
+}
+
+function render() {
+  const g = guild(); if (!g) { $('nowplaying').textContent = 'Der Bot ist auf keinem Server.'; return; }
+  const sel = $('playChannel'), prev = sel.value;
+  sel.innerHTML = g.voice_channels.map(c => `<option value="${c.id}">🔊 ${esc(c.name)}</option>`).join('');
+  sel.value = g.voice_channel || prev || g.settings.voice_channel_id;
+  const c = g.current;
+  if (!c) $('nowplaying').innerHTML = '<span class="muted">Nichts. Starte unten einen Song.</span>';
+  else {
+    const thumb = c.youtube_id ? `https://img.youtube.com/vi/${c.youtube_id}/mqdefault.jpg` : (c.thumbnail || '');
+    const pct = c.duration ? Math.min(100, g.position / c.duration * 100) : 0;
+    $('nowplaying').innerHTML = `<div class="np">${thumb ? `<img src="${esc(thumb)}">` : ''}<div style="flex:1">
+      <div class="title"><a href="${esc(c.url)}" target="_blank">${esc(c.title)}</a> ${c.loading ? '<span class="pill">lädt…</span>' : ''}</div>
+      <div class="muted">${esc(c.author || '')} · angefragt von ${esc(c.requester || 'Autoplay')}</div>
+      <div class="bar" onclick="seekClick(event, ${c.duration || 0})"><div style="width:${pct}%"></div></div>
+      <div class="row" style="justify-content:space-between"><span class="muted">${fmt(g.position)} / ${fmt(c.duration)}</span>
+      <span class="row">
+        <button class="btn" onclick="ctl('${g.paused ? 'resume' : 'pause'}')">${g.paused ? '▶ Weiter' : '⏸ Pause'}</button>
+        <button class="btn" onclick="ctl('skip')">⏭ Skip</button>
+        <button class="btn danger" onclick="ctl('stop')">⏹ Stop</button>
+        🔊 <input type="range" min="0" max="150" value="${g.volume}" onchange="ctl('volume', {value: +this.value})" style="width:110px">
+        <span class="muted">${g.volume}</span></span></div></div></div>`;
+  }
+  const total = g.queue.reduce((a, t) => a + (t.duration || 0), 0);
+  $('qinfo').textContent = `${g.queue_length} Einträge · ${fmt(total)} · ${g.settings.queue_type} · Repeat ${g.settings.repeat_mode}`;
+  $('queue').innerHTML = g.queue.length ? g.queue.map((t, i) => `<tr><td class="num">${i + 1}.</td>
+    <td><a href="${esc(t.url)}" target="_blank">${esc(t.title)}</a> <span class="muted">· ${fmt(t.duration)} · ${esc(t.requester)}</span></td>
+    <td class="act"><button title="nach oben" onclick="ctl('move',{from:${i},to:${Math.max(0, i - 1)}})">▲</button>
+    <button title="nach unten" onclick="ctl('move',{from:${i},to:${Math.min(g.queue.length - 1, i + 1)}})">▼</button>
+    <button title="entfernen" onclick="ctl('remove',{index:${i}})">✕</button></td></tr>`).join('') : '<tr><td class="muted">Die Warteschlange ist leer.</td></tr>';
+}
+
+function seekClick(e, dur) { if (!dur) return; const r = e.currentTarget.getBoundingClientRect(); ctl('seek', { value: Math.round((e.clientX - r.left) / r.width * dur) }); }
+async function ctl(action, extra = {}) { try { await api(`/api/guild/${guildId}/control`, { method: 'POST', body: { action, ...extra } }); setTimeout(refresh, 300); } catch (e) { toast(e.message, true); } }
+
+async function playNow(next = false, q) {
+  const query = q || $('playQuery').value.trim(); if (!query) return;
+  toast('Lade… ' + query);
+  try { const r = await api(`/api/guild/${guildId}/play`, { method: 'POST', body: { query, channel_id: $('playChannel').value, next } });
+    toast(r.added > 1 ? `${r.added} Tracks hinzugefügt${r.title ? ' (' + r.title + ')' : ''}` : `Hinzugefügt: ${r.title}`);
+    $('playQuery').value = ''; $('results').innerHTML = ''; refresh();
+  } catch (e) { toast('Fehler: ' + e.message, true); }
+}
+async function doSearch() {
+  const q = $('playQuery').value.trim(); if (!q) return;
+  $('results').innerHTML = '<div class="muted">Suche…</div>';
+  try { const r = await api('/api/search?q=' + encodeURIComponent(q));
+    $('results').innerHTML = r.map(t => `<div>${t.youtube_id ? `<img src="https://img.youtube.com/vi/${t.youtube_id}/default.jpg">` : ''}
+      <span class="t"><a href="${esc(t.url)}" target="_blank">${esc(t.title)}</a><br><span class="muted">${esc(t.author || '')} · ${fmt(t.duration_ms)}</span></span>
+      <button class="btn" data-url="${esc(t.url)}" onclick="playNow(false, this.dataset.url)">▶</button></div>`).join('') || '<div class="muted">Keine Treffer.</div>';
+  } catch (e) { $('results').innerHTML = ''; toast('Fehler: ' + e.message, true); }
+}
+
+function fillServer() {
+  const g = guild(); if (!g) return; const s = g.settings;
+  const opts = (list, none, prefix = '') => `<option value="0">${none}</option>` + list.map(c => `<option value="${c.id}">${prefix}${esc(c.name)}</option>`).join('');
+  $('s_tc').innerHTML = opts(g.text_channels, 'Alle Kanäle', '# '); $('s_tc').value = s.text_channel_id;
+  $('s_vc').innerHTML = opts(g.voice_channels, 'Alle Kanäle', '🔊 '); $('s_vc').value = s.voice_channel_id;
+  $('s_dj').innerHTML = opts(g.roles, 'Keine (nur Admins)'); $('s_dj').value = s.dj_role_id;
+  $('s_pl').innerHTML = '<option value="">Keine</option>' + state.playlists.map(p => `<option>${esc(p)}</option>`).join(''); $('s_pl').value = s.default_playlist || '';
+  $('s_rep').value = s.repeat_mode; $('s_qt').value = s.queue_type;
+  $('s_skip').value = s.skip_ratio < 0 ? '' : Math.round(s.skip_ratio * 100); $('s_vol').value = s.volume;
+}
+async function saveServer() {
+  const skip = $('s_skip').value === '' ? -1 : (+$('s_skip').value) / 100;
+  try { await api(`/api/guild/${guildId}/settings`, { method: 'POST', body: { text_channel_id: $('s_tc').value, voice_channel_id: $('s_vc').value, dj_role_id: $('s_dj').value,
+    default_playlist: $('s_pl').value, repeat_mode: $('s_rep').value, queue_type: $('s_qt').value, skip_ratio: skip, volume: +$('s_vol').value } });
+    toast('Gespeichert'); refresh(); } catch (e) { toast(e.message, true); }
+}
+
+async function loadConfig() {
+  cfg = await api('/api/config');
+  const set = (id, v) => $(id).value = v ?? '';
+  set('c_owner', cfg.owner); set('c_game', cfg.game); set('c_status', cfg.status); set('c_maxtime', cfg.maxtime); set('c_maxpages', cfg.maxytplaylistpages);
+  set('c_skipratio', cfg.skipratio); set('c_alone', cfg.alonetimeuntilstop); set('c_plfolder', cfg.playlistsfolder);
+  ['success', 'warning', 'error', 'loading', 'searching'].forEach(k => set('c_' + k, cfg[k])); set('c_loglevel', cfg.loglevel);
+  $('c_stay').checked = cfg.stayinchannel; $('c_songinstatus').checked = cfg.songinstatus; $('c_npimages').checked = cfg.npimages;
+  $('c_updates').checked = cfg.updatealerts; $('c_eval').checked = cfg.eval; set('c_port', cfg.web.port);
+  $('c_owner').placeholder = 'erkannt: ' + cfg.detected_owner; $('c_token').placeholder = cfg.has_token ? '•••••• (gesetzt)' : 'kein Token gesetzt!';
+}
+async function saveConfig() {
+  const body = { token: $('c_token').value, owner: $('c_owner').value || '0', game: $('c_game').value, status: $('c_status').value, maxtime: +$('c_maxtime').value,
+    maxytplaylistpages: +$('c_maxpages').value, skipratio: +$('c_skipratio').value, alonetimeuntilstop: +$('c_alone').value, playlistsfolder: $('c_plfolder').value,
+    success: $('c_success').value, warning: $('c_warning').value, error: $('c_error').value, loading: $('c_loading').value, searching: $('c_searching').value,
+    loglevel: $('c_loglevel').value, stayinchannel: $('c_stay').checked, songinstatus: $('c_songinstatus').checked, npimages: $('c_npimages').checked,
+    updatealerts: $('c_updates').checked, eval: $('c_eval').checked, web: { port: +$('c_port').value, password: $('c_password').value } };
+  try { const r = await api('/api/config', { method: 'POST', body }); $('c_token').value = ''; $('c_password').value = '';
+    toast(r.restart_needed ? 'Gespeichert – Neustart nötig, damit alles greift.' : 'Gespeichert'); } catch (e) { toast(e.message, true); }
+}
+async function restart() { if (!confirm('Bot neu starten?')) return; await api('/api/restart', { method: 'POST' }).catch(() => {}); toast('Starte neu…'); setTimeout(refresh, 5000); }
+
+async function uploadUpdate() {
+  const f = $('updFile').files[0]; if (!f) return toast('Bitte eine ZIP-Datei wählen', true);
+  if (!confirm(`Update „${f.name}“ installieren? Der Bot startet danach neu.`)) return;
+  $('updStatus').textContent = 'Lade hoch und installiere… (' + Math.round(f.size / 1048576) + ' MB)';
+  try {
+    const r = await fetch('/api/update', { method: 'POST', body: f, headers: { 'Content-Type': 'application/zip' } });
+    if (!r.ok) throw new Error(await r.text());
+    const j = await r.json();
+    $('updStatus').textContent = `✅ ${j.old} → ${j.new} installiert. Bot startet neu…`;
+    const wait = async () => { try { const s = await api('/api/status'); $('updStatus').textContent = `✅ Läuft wieder – Version ${s.version}`; refresh(); } catch (e) { setTimeout(wait, 2000); } };
+    setTimeout(wait, 4000);
+  } catch (e) { $('updStatus').textContent = '❌ ' + e.message; }
+}
+async function loadPlaylists(select) {
+  const names = await api('/api/playlists');
+  $('plSel').innerHTML = names.map(n => `<option>${esc(n)}</option>`).join('');
+  if (select) $('plSel').value = select;
+  if ($('plSel').value) loadPlaylist($('plSel').value); else $('plText').value = '';
+}
+async function loadPlaylist(n) { const r = await api('/api/playlists/' + encodeURIComponent(n)); $('plText').value = r.text; }
+async function savePlaylist() { const n = $('plSel').value; if (!n) return toast('Keine Playlist gewählt', true);
+  try { await api('/api/playlists/' + encodeURIComponent(n), { method: 'PUT', body: { text: $('plText').value } }); toast('Gespeichert'); } catch (e) { toast(e.message, true); } }
+async function newPlaylist() { const n = $('plNew').value.trim().replace(/\s+/g, '_'); if (!n) return;
+  try { await api('/api/playlists/' + encodeURIComponent(n), { method: 'PUT', body: { text: '' } }); $('plNew').value = ''; loadPlaylists(n); } catch (e) { toast(e.message, true); } }
+async function deletePlaylist() { const n = $('plSel').value; if (!n || !confirm(`Playlist „${n}“ löschen?`)) return;
+  await api('/api/playlists/' + encodeURIComponent(n), { method: 'DELETE' }); loadPlaylists(); }
+
+async function loadYt() {
+  const [y, c] = await Promise.all([api('/api/ytdlp'), api('/api/cookies')]);
+  if (!cfg) await loadConfig();
+  $('ytinfo').innerHTML = `yt-dlp <b>${esc(y.version)}</b> <span class="muted">(${esc(y.path)}${y.managed ? ', wird automatisch aktualisiert' : ''})</span><br>
+    deno: ${esc(y.deno)}<br>ffmpeg: ${esc(y.ffmpeg)}`;
+  $('cookieinfo').textContent = c.exists ? `✅ cookies.txt vorhanden (${c.entries} Einträge)` : 'Keine cookies.txt hinterlegt.';
+  $('ytargs').value = (cfg.ytdlp.extra_args || []).join('\n'); $('ytcount').value = cfg.ytdlp.search_results;
+}
+async function ytUpdate() { $('ytout').classList.remove('hidden'); $('ytout').textContent = 'Aktualisiere…';
+  try { const r = await api('/api/ytdlp/update', { method: 'POST' }); $('ytout').textContent = r.output; loadYt(); } catch (e) { $('ytout').textContent = e.message; } }
+async function saveYt() {
+  const extra = $('ytargs').value.split('\n').map(s => s.trim()).filter(Boolean);
+  try { await api('/api/config', { method: 'POST', body: { ytdlp: { extra_args: extra, search_results: +$('ytcount').value } } }); cfg = null; toast('Gespeichert'); } catch (e) { toast(e.message, true); } }
+async function uploadCookies() { const f = $('cookieFile').files[0]; if (!f) return toast('Datei wählen', true);
+  try { await api('/api/cookies', { method: 'POST', body: await f.text(), headers: { 'Content-Type': 'text/plain' } }); toast('Cookies gespeichert'); loadYt(); } catch (e) { toast(e.message, true); } }
+async function deleteCookies() { await api('/api/cookies', { method: 'DELETE' }); loadYt(); }
+async function loadLogs() { const l = await api('/api/logs'); const el = $('logs'); el.textContent = l.join('\n'); el.scrollTop = el.scrollHeight; }
+
+refresh();
+setInterval(() => { if (tab === 'player' && !document.hidden) refresh(); }, 3000);
+</script>
+</body>
+</html>

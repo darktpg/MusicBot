@@ -1,0 +1,13 @@
+*.log
+.DS_Store
+/.update
+/Playlists
+/bin
+/dist
+/releases
+/target
+MusicBot-master.zip
+config.toml
+cookies.txt
+serversettings.json
+token.env

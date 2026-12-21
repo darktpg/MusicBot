@@ -1,0 +1,32 @@
+[package]
+name = "musicbot"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+serenity = { version = "0.12", default-features = false, features = ["builder", "cache", "client", "gateway", "model", "http", "utils", "rustls_backend", "voice", "collector", "chrono"] }
+songbird = { version = "0.6.1", features = ["builtin-queue"] }
+symphonia = { version = "0.5", features = ["pcm", "wav"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dashmap = "6"
+parking_lot = "0.12"
+rand = "0.8"
+regex = "1"
+axum = { version = "0.7", features = ["multipart"] }
+rhai = { version = "1", features = ["sync"] }
+urlencoding = "2"
+async-trait = "0.1"
+chrono = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
