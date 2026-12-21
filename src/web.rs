@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,7 +19,6 @@ use serenity::all::{ChannelId, ChannelType};
 use crate::bot::Bot;
 use crate::config::Config;
 use crate::queue::{QueuedTrack, Requester};
-use crate::ytdl::LoadResult;
 
 #[derive(Clone)]
 struct AppState {
@@ -37,6 +37,7 @@ pub fn start(bot: Arc<Bot>) {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/status", get(status))
+        .route("/api/events", get(events))
         .route("/api/guild/:id/settings", post(guild_settings))
         .route("/api/guild/:id/control", post(control))
         .route("/api/guild/:id/play", post(play))
@@ -125,7 +126,31 @@ fn track_json(t: &QueuedTrack) -> Value {
 
 async fn status(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
     authed(&s, &headers)?;
-    let bot = &s.bot;
+    Ok(Json(status_json(&s.bot).await))
+}
+
+/// Live-Updates per Server-Sent Events: sendet den Status, sobald er sich ändert (Prüfung jede Sekunde).
+async fn events(State(s): State<AppState>, headers: HeaderMap) -> Result<Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>, (StatusCode, String)> {
+    authed(&s, &headers)?;
+    let bot = s.bot.clone();
+    let stream = futures::stream::unfold((bot, String::new(), true), |(bot, last, first)| async move {
+        loop {
+            if !first {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let text = status_json(&bot).await.to_string();
+            if text != last {
+                return Some((Ok(Event::default().event("status").data(text.clone())), (bot, text, false)));
+            }
+            if first {
+                return Some((Ok(Event::default().comment("ok")), (bot, text, false)));
+            }
+        }
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn status_json(bot: &Arc<Bot>) -> Value {
     let ctx = bot.ctx();
     let mut guilds = Vec::new();
     let mut user = Value::Null;
@@ -153,7 +178,7 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
             let gidu = gid.get();
             let settings = bot.settings.get(gidu);
             let pos = bot.position_ms(gidu).await;
-            let (current, queue, paused, volume) = {
+            let (current, queue, paused, volume, history) = {
                 let p = bot.player(gidu);
                 let pl = p.lock();
                 (
@@ -162,9 +187,10 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
                         j["loading"] = json!(c.handle.is_none());
                         j
                     }),
-                    pl.queue.list.iter().take(100).map(track_json).collect::<Vec<_>>(),
+                    pl.queue.list.iter().take(200).map(track_json).collect::<Vec<_>>(),
                     pl.paused,
                     pl.volume,
+                    pl.history.iter().take(30).map(track_json).collect::<Vec<_>>(),
                 )
             };
             let qlen = bot.player(gidu).lock().queue.len();
@@ -173,7 +199,8 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
                 "voice_channel": bot.bot_voice_channel(gidu).map(|c| c.to_string()),
                 "text_channels": text, "voice_channels": voice, "roles": roles,
                 "current": current, "position": pos, "paused": paused, "volume": volume,
-                "queue": queue, "queue_length": qlen,
+                "queue": queue, "queue_length": qlen, "history": history,
+                "panel": bot.panels.get(&gidu).map(|e| e.value().0.to_string()),
                 "settings": {
                     "text_channel_id": settings.text_channel_id.to_string(),
                     "voice_channel_id": settings.voice_channel_id.to_string(),
@@ -183,11 +210,12 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
                     "repeat_mode": settings.repeat_mode,
                     "skip_ratio": settings.skip_ratio,
                     "queue_type": settings.queue_type,
+                    "autoplay": settings.autoplay,
                 }
             }));
         }
     }
-    Ok(Json(json!({
+    json!({
         "connected": ctx.is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         "user": user,
@@ -195,7 +223,7 @@ async fn status(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
         "uptime": bot.started.elapsed().as_secs(),
         "guilds": guilds,
         "playlists": crate::playlists::names(&bot.playlists_dir()),
-    })))
+    })
 }
 
 fn parse_id(v: &Value) -> u64 {
@@ -228,6 +256,9 @@ async fn guild_settings(State(s): State<AppState>, headers: HeaderMap, Path(id):
         if let Some(x) = v.get("queue_type").and_then(|x| serde_json::from_value(x.clone()).ok()) {
             gs.queue_type = x;
         }
+        if let Some(x) = v.get("autoplay").and_then(Value::as_bool) {
+            gs.autoplay = x;
+        }
         if let Some(x) = v.get("skip_ratio").and_then(Value::as_f64) {
             gs.skip_ratio = if x < 0.0 { -1.0 } else { x.min(1.0) };
         }
@@ -236,6 +267,7 @@ async fn guild_settings(State(s): State<AppState>, headers: HeaderMap, Path(id):
     if let Some(vol) = v.get("volume").and_then(Value::as_u64) {
         bot.set_volume(id, vol.min(150) as u32);
     }
+    crate::commands::music::touch_panel(bot, id);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -274,12 +306,52 @@ async fn control(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<u
             }
         }
         "clear" => bot.player(id).lock().queue.clear(),
+        "previous" => {
+            if bot.previous(id).is_none() {
+                return Err(err(StatusCode::BAD_REQUEST, "Kein vorheriger Song"));
+            }
+        }
+        "repeat" => {
+            let m = v.get("value").and_then(|x| serde_json::from_value(x.clone()).ok());
+            bot.settings.update(id, |s| {
+                s.repeat_mode = m.unwrap_or(match s.repeat_mode {
+                    crate::queue::RepeatMode::Off => crate::queue::RepeatMode::All,
+                    crate::queue::RepeatMode::All => crate::queue::RepeatMode::Single,
+                    crate::queue::RepeatMode::Single => crate::queue::RepeatMode::Off,
+                })
+            });
+        }
+        "autoplay" => {
+            let on = bot.settings.update(id, |s| s.autoplay = v.get("value").and_then(Value::as_bool).unwrap_or(!s.autoplay)).autoplay;
+            if on && bot.in_voice(id) && bot.player(id).lock().current.is_none() {
+                let b = bot.clone();
+                tokio::spawn(async move {
+                    b.autoplay_next(id).await;
+                });
+            }
+        }
+        "replay" => {
+            let i = v.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            let t = bot.player(id).lock().history.get(i).cloned();
+            let Some(mut t) = t else { return Err(err(StatusCode::BAD_REQUEST, "Ungültiger Index")) };
+            if !bot.in_voice(id) {
+                return Err(err(StatusCode::BAD_REQUEST, "Bot ist in keinem Sprachkanal"));
+            }
+            t.start_ms = 0;
+            t.requester = Requester { id: bot.owner(), name: "Dashboard".into(), avatar: None };
+            bot.add_track(id, t, v.get("next").and_then(Value::as_bool).unwrap_or(false));
+        }
+        "panel" => {
+            let ch = v.get("channel_id").map(parse_id).filter(|c| *c != 0).map(ChannelId::new);
+            bot.ensure_panel(id, ch, ch.is_some()).await;
+        }
         "shuffle" => {
             use rand::seq::SliceRandom;
             bot.player(id).lock().queue.list.shuffle(&mut rand::thread_rng());
         }
         _ => return Err(err(StatusCode::BAD_REQUEST, "Unbekannte Aktion")),
     }
+    crate::commands::music::touch_panel(bot, id);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -306,39 +378,13 @@ async fn play(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<u64>
         bot.join(id, ChannelId::new(ch)).await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("Join fehlgeschlagen: {e}")))?;
     }
     let requester = Requester { id: bot.owner(), name: "Dashboard".into(), avatar: None };
+    let msg = crate::commands::music::load_and_queue(bot, id, requester, req.query.trim(), req.next, None).await;
     let cfg = bot.cfg();
-    let mut result = bot.ytdl.load(req.query.trim()).await;
-    if matches!(result, Ok(LoadResult::NoMatches)) {
-        result = bot.ytdl.search_first("ytsearch", req.query.trim()).await;
+    let clean = msg.replace(&cfg.success, "").replace(&cfg.warning, "").replace(&cfg.error, "").replace("**", "").replace('`', "");
+    if msg.starts_with(&cfg.error) || msg.starts_with(&cfg.warning) {
+        return Err(err(StatusCode::BAD_REQUEST, clean.trim().to_string()));
     }
-    let mk = |info| QueuedTrack { info, requester: requester.clone(), start_ms: 0 };
-    match result {
-        Err(e) => Err(err(StatusCode::BAD_GATEWAY, e)),
-        Ok(LoadResult::NoMatches) => Err(err(StatusCode::NOT_FOUND, "Keine Treffer")),
-        Ok(LoadResult::Track(info)) => {
-            if cfg.is_too_long(info.duration_ms) {
-                return Err(err(StatusCode::BAD_REQUEST, "Track ist länger als maxtime"));
-            }
-            let title = info.title.clone();
-            let mut qt = mk(info);
-            qt.start_ms = if qt.info.duration_ms.is_some() { crate::ytdl::start_time_from_url(&req.query) } else { 0 };
-            let pos = bot.add_track(id, qt, req.next);
-            Ok(Json(json!({"ok": true, "added": 1, "title": title, "position": pos})))
-        }
-        Ok(LoadResult::Playlist { tracks, selected, name }) => {
-            let n = tracks.len();
-            let mut added = 0;
-            let ordered: Vec<_> = match selected {
-                Some(i) => std::iter::once(tracks[i].clone()).chain(tracks.into_iter().enumerate().filter(|(j, _)| *j != i).map(|(_, t)| t)).collect(),
-                None => tracks,
-            };
-            for t in ordered.into_iter().filter(|t| !cfg.is_too_long(t.duration_ms)) {
-                bot.add_track(id, mk(t), false);
-                added += 1;
-            }
-            Ok(Json(json!({"ok": true, "added": added, "total": n, "title": name})))
-        }
-    }
+    Ok(Json(json!({"ok": true, "message": clean.trim()})))
 }
 
 #[derive(Deserialize)]

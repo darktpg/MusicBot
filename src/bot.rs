@@ -11,8 +11,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serenity::all::{
-    ActivityData, ChannelId, Colour, Context, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor,
-    CreateEmbedFooter, CreateMessage, EditMessage, GuildId, MessageId, OnlineStatus, ButtonStyle, UserId,
+    ActivityData, ChannelId, Colour, Context, CreateMessage, GuildId, MessageId, OnlineStatus, UserId,
 };
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
 use songbird::tracks::TrackHandle;
@@ -23,12 +22,11 @@ use crate::logbuf::LogBuffer;
 use crate::playlists;
 use crate::queue::{Queue, QueuedTrack, RepeatMode, Requester, Source};
 use crate::settings::SettingsManager;
-use crate::util::{escape_md, filter, format_time, progress_bar, volume_icon};
+use crate::util::{escape_md, filter};
 use crate::ytdl::{ErrLog, Ytdl};
 
 pub const PLAY_EMOJI: &str = "▶";
 pub const PAUSE_EMOJI: &str = "⏸";
-pub const STOP_EMOJI: &str = "⏹";
 
 pub struct Current {
     pub track: QueuedTrack,
@@ -53,7 +51,11 @@ pub struct GuildPlayer {
     pub generation: u64,
     /// Kanal für Fehlermeldungen beim Abspielen
     pub last_channel: Option<ChannelId>,
+    /// Zuletzt gespielt (neueste zuerst, max. 50)
+    pub history: VecDeque<QueuedTrack>,
 }
+
+pub const HISTORY_MAX: usize = 50;
 
 impl GuildPlayer {
     fn next_gen(&mut self) -> u64 {
@@ -73,7 +75,11 @@ pub struct Bot {
     pub ctx: RwLock<Option<Context>>,
     pub owner_id: AtomicU64,
     pub http: reqwest::Client,
-    pub np_messages: DashMap<u64, (ChannelId, MessageId)>,
+    /// Player-Panel pro Server: (Kanal, Nachricht)
+    pub panels: DashMap<u64, (ChannelId, MessageId)>,
+    /// Zuletzt gesendeter Panel-Inhalt (um unnötige Edits zu sparen)
+    pub panel_last: DashMap<u64, String>,
+    pub userplaylists: crate::userdata::UserPlaylists,
     pub alone_since: DashMap<u64, Instant>,
     pub logs: LogBuffer,
     pub started: Instant,
@@ -113,6 +119,7 @@ impl Bot {
                     paused: false,
                     generation: 0,
                     last_channel: None,
+                    history: VecDeque::new(),
                 }))
             })
             .clone()
@@ -325,6 +332,7 @@ impl Bot {
         let next_gen = {
             let mut pl = p.lock();
             let Some(cur) = pl.current.take_if(|c| c.gen == gen) else { return };
+            push_history(&mut pl, &cur.track);
             if finished && repeat != RepeatMode::Off {
                 let mut clone = cur.track.clone();
                 clone.start_ms = 0;
@@ -351,15 +359,26 @@ impl Bot {
         match next_gen {
             Some(g) => self.spawn_start(gid, g),
             None => {
-                if !self.play_from_default(gid) {
-                    self.on_queue_empty(gid).await;
+                if self.play_from_default(gid) {
+                    return;
                 }
+                if self.settings.get(gid).autoplay {
+                    let bot = self.clone();
+                    tokio::spawn(async move {
+                        if !bot.autoplay_next(gid).await {
+                            bot.on_queue_empty(gid).await;
+                        }
+                    });
+                    return;
+                }
+                self.on_queue_empty(gid).await;
             }
         }
     }
 
     async fn on_queue_empty(self: &Arc<Self>, gid: u64) {
         self.update_presence();
+        self.refresh_panel(gid).await;
         if let Some(call) = self.songbird.get(GuildId::new(gid)) {
             call.lock().await.stop();
         }
@@ -442,6 +461,8 @@ impl Bot {
 
     fn on_track_start(self: &Arc<Self>, gid: u64) {
         self.update_presence();
+        let bot = self.clone();
+        tokio::spawn(async move { bot.ensure_panel(gid, None, false).await });
         // Nächsten Track vorab auflösen → schneller Übergang
         let next = self.player(gid).lock().queue.list.first().map(|t| t.info.clone());
         if let Some(info) = next {
@@ -482,7 +503,11 @@ impl Bot {
             pl.default_queue.clear();
             pl.next_gen();
             pl.paused = false;
-            pl.current.take().and_then(|c| c.handle)
+            let cur = pl.current.take();
+            if let Some(c) = &cur {
+                push_history(&mut pl, &c.track);
+            }
+            cur.and_then(|c| c.handle)
         };
         if let Some(h) = handle {
             let _ = h.stop();
@@ -578,101 +603,89 @@ impl Bot {
             .unwrap_or(fallback)
     }
 
-    /// "Now Playing"-Nachricht (Text + Embed) – `None` wenn nichts läuft.
-    pub async fn now_playing(&self, gid: u64) -> Option<(String, CreateEmbed)> {
-        if !self.is_playing(gid) {
-            return None;
+    /// Vorheriger Titel aus dem Verlauf; der aktuelle wandert an den Anfang der Queue.
+    pub fn previous(self: &Arc<Self>, gid: u64) -> Option<String> {
+        let p = self.player(gid);
+        let (old, g, title) = {
+            let mut pl = p.lock();
+            let prev = pl.history.pop_front()?;
+            let g = pl.next_gen();
+            let old = pl.current.take();
+            if let Some(c) = &old {
+                let mut t = c.track.clone();
+                t.start_ms = 0;
+                pl.queue.add_at(0, t);
+            }
+            let title = prev.info.title.clone();
+            let mut prev = prev;
+            prev.start_ms = 0;
+            pl.current = Some(new_current(prev, g));
+            (old.and_then(|c| c.handle), g, title)
+        };
+        if let Some(h) = old {
+            let _ = h.stop();
         }
-        let pos = self.position_ms(gid).await;
-        let (track, paused, volume) = {
+        self.spawn_start(gid, g);
+        Some(title)
+    }
+
+    /// Autoplay: nächsten ähnlichen Song über den YouTube-Mix (`list=RD<id>`) holen.
+    pub async fn autoplay_next(self: &Arc<Self>, gid: u64) -> bool {
+        // MUSICBOT_AUTOPLAY_ALONE=1: auch ohne Zuhörer (nur zum Testen)
+        let alone_ok = std::env::var("MUSICBOT_AUTOPLAY_ALONE").is_ok();
+        if !self.in_voice(gid) || (self.is_alone(gid) && !alone_ok) {
+            tracing::info!("Guild {gid}: Autoplay übersprungen (nicht verbunden oder allein im Kanal)");
+            return false;
+        }
+        let (seed, seed_info, recent): (Option<String>, Option<crate::queue::TrackInfo>, HashSet<String>) = {
             let p = self.player(gid);
             let pl = p.lock();
-            let c = pl.current.as_ref()?;
-            (c.track.clone(), pl.paused, pl.volume)
+            let seed_t = pl.history.iter().find(|t| t.info.youtube_id.is_some()).map(|t| t.info.clone());
+            let mut recent: HashSet<String> = pl.history.iter().filter_map(|t| t.info.youtube_id.clone()).collect();
+            recent.extend(pl.queue.list.iter().filter_map(|t| t.info.youtube_id.clone()));
+            (seed_t.as_ref().and_then(|t| t.youtube_id.clone()), seed_t, recent)
+        };
+        let Some(seed) = seed else {
+            tracing::info!("Guild {gid}: Autoplay – kein YouTube-Song im Verlauf als Ausgangspunkt");
+            return false;
         };
         let cfg = self.cfg();
-        let vc = self.bot_voice_channel(gid).map(|c| format!("<#{c}>")).unwrap_or_default();
-        let content = filter(&format!("{} **Now Playing in {}...**", cfg.success, vc));
-        let mut eb = CreateEmbed::new().colour(self.bot_colour(gid));
-        if track.requester.id != 0 {
-            let mut author = CreateEmbedAuthor::new(&track.requester.name);
-            if let Some(a) = &track.requester.avatar {
-                author = author.icon_url(a);
-            }
-            eb = eb.author(author);
-        }
-        eb = eb.title(crate::util::truncate(&track.info.title, 250));
-        if track.info.url.starts_with("http") {
-            eb = eb.url(&track.info.url);
-        }
-        if cfg.npimages {
-            if let Some(id) = &track.info.youtube_id {
-                eb = eb.thumbnail(format!("https://img.youtube.com/vi/{id}/mqdefault.jpg"));
-            } else if let Some(t) = &track.info.thumbnail {
-                eb = eb.thumbnail(t);
-            }
-        }
-        if let Some(a) = track.info.author.as_ref().filter(|a| !a.is_empty()) {
-            eb = eb.footer(CreateEmbedFooter::new(format!("Source: {a}")));
-        }
-        let progress = match track.info.duration_ms {
-            Some(d) if d > 0 => pos as f64 / d as f64,
-            _ => 0.0,
+        let usable = |t: &crate::queue::TrackInfo| {
+            t.youtube_id.as_ref().map(|id| id != &seed && !recent.contains(id)).unwrap_or(false)
+                && !cfg.is_too_long(t.duration_ms)
+                && t.duration_ms.map(|d| d > 30_000 && d < 15 * 60_000).unwrap_or(false)
         };
-        eb = eb.description(format!(
-            "{} {} `[{}/{}]` {}",
-            if paused { PAUSE_EMOJI } else { PLAY_EMOJI },
-            progress_bar(progress),
-            format_time(Some(pos)),
-            format_time(track.info.duration_ms),
-            volume_icon(volume)
-        ));
-        Some((content, eb))
-    }
-
-    pub fn no_music(&self, gid: u64) -> (String, CreateEmbed) {
-        let volume = self.player(gid).lock().volume;
-        let cfg = self.cfg();
-        (
-            filter(&format!("{} **Now Playing...**", cfg.success)),
-            CreateEmbed::new()
-                .title("No music playing")
-                .description(format!("{} {} {}", STOP_EMOJI, progress_bar(-1.0), volume_icon(volume)))
-                .colour(self.bot_colour(gid)),
-        )
-    }
-
-    /// Buttons unter der Now-Playing-Nachricht.
-    pub fn np_buttons(&self, gid: u64) -> Vec<CreateActionRow> {
-        let paused = self.player(gid).lock().paused;
-        vec![CreateActionRow::Buttons(vec![
-            CreateButton::new("np_pause")
-                .emoji(if paused { '▶' } else { '⏸' })
-                .style(ButtonStyle::Secondary),
-            CreateButton::new("np_skip").emoji('⏭').style(ButtonStyle::Secondary),
-            CreateButton::new("np_stop").emoji('⏹').style(ButtonStyle::Danger),
-            CreateButton::new("np_queue").label("Queue").emoji('📜').style(ButtonStyle::Secondary),
-        ])]
-    }
-
-    /// Aktualisiert alle gemerkten Now-Playing-Nachrichten (alle 5s).
-    pub async fn update_np_messages(&self) {
-        let Some(ctx) = self.ctx() else { return };
-        let entries: Vec<(u64, (ChannelId, MessageId))> =
-            self.np_messages.iter().map(|e| (*e.key(), *e.value())).collect();
-        for (gid, (ch, msg)) in entries {
-            let edit = match self.now_playing(gid).await {
-                Some((content, embed)) => EditMessage::new().content(content).embed(embed).components(self.np_buttons(gid)),
-                None => {
-                    self.np_messages.remove(&gid);
-                    let (content, embed) = self.no_music(gid);
-                    EditMessage::new().content(content).embed(embed).components(vec![])
+        // 1. YouTube-Mix (ähnliche Songs)
+        let url = format!("https://www.youtube.com/watch?v={seed}&list=RD{seed}");
+        let mut pick = match self.ytdl.load(&url).await {
+            Ok(crate::ytdl::LoadResult::Playlist { tracks, .. }) => tracks.into_iter().find(|t| usable(t)),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("Autoplay-Mix für {seed}: {e}");
+                None
+            }
+        };
+        // 2. Fallback (manche Videos haben keinen Mix): Suche nach Kanal bzw. Titel
+        if pick.is_none() {
+            let q = seed_info.as_ref().map(|t| t.author.clone().unwrap_or_else(|| t.title.clone())).unwrap_or_default();
+            if !q.is_empty() {
+                if let Ok(res) = self.ytdl.search("ytsearch", &q, 10).await {
+                    pick = res.into_iter().find(|t| usable(t));
                 }
-            };
-            if ch.edit_message(&ctx.http, msg, edit).await.is_err() {
-                self.np_messages.remove(&gid);
             }
         }
+        let Some(info) = pick else {
+            tracing::info!("Guild {gid}: Autoplay – nichts Passendes gefunden");
+            return false;
+        };
+        // Nur wenn inzwischen nichts anderes gestartet wurde
+        if self.player(gid).lock().current.is_some() {
+            return true;
+        }
+        tracing::info!("Guild {gid}: Autoplay → {}", info.title);
+        let requester = Requester { id: 0, name: "Autoplay".into(), avatar: None };
+        self.add_track(gid, QueuedTrack { info, requester, start_ms: 0 }, false);
+        true
     }
 
     /// Presence: Song im Status (songinstatus) oder konfiguriertes Spiel.
@@ -710,7 +723,7 @@ impl Bot {
         }
     }
 
-    fn is_alone(&self, gid: u64) -> bool {
+    pub fn is_alone(&self, gid: u64) -> bool {
         let Some(ch) = self.bot_voice_channel(gid) else { return false };
         let Some(ctx) = self.ctx() else { return false };
         let Some(guild) = ctx.cache.guild(GuildId::new(gid)) else { return false };
@@ -748,6 +761,15 @@ impl Bot {
     pub fn is_owner(&self, user: UserId) -> bool {
         user.get() == self.owner()
     }
+}
+
+fn push_history(pl: &mut GuildPlayer, t: &QueuedTrack) {
+    // Doppelte direkt hintereinander vermeiden (z.B. Repeat Single)
+    if pl.history.front().map(|h| h.info.url == t.info.url).unwrap_or(false) {
+        return;
+    }
+    pl.history.push_front(t.clone());
+    pl.history.truncate(HISTORY_MAX);
 }
 
 fn new_current(track: QueuedTrack, gen: u64) -> Current {

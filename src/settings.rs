@@ -30,6 +30,9 @@ pub struct GuildSettings {
     pub skip_ratio: f64,
     #[serde(default)]
     pub queue_type: QueueType,
+    /// Ähnliche Songs automatisch abspielen, wenn die Queue leer ist
+    #[serde(default)]
+    pub autoplay: bool,
 }
 
 fn default_volume() -> u32 {
@@ -54,6 +57,7 @@ impl Default for GuildSettings {
             prefix: None,
             skip_ratio: -1.0,
             queue_type: QueueType::Fair,
+            autoplay: false,
         }
     }
 }

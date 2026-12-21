@@ -11,3 +11,4 @@ config.toml
 cookies.txt
 serversettings.json
 token.env
+userplaylists.json

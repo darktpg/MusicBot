@@ -1,4 +1,4 @@
-//! Owner-Befehle: autoplaylist, debug, eval, playlist, setavatar, setgame, setname, setstatus, shutdown.
+//! /owner: autoplaylist, debug, eval, serverplaylist make|delete|append|all, setavatar, setgame, setname, setstatus, shutdown.
 
 use serenity::all::{ActivityData, CreateAttachment, EditProfile, GuildId};
 
@@ -6,8 +6,21 @@ use super::{Ctx, Reply};
 use crate::bot::parse_status;
 use crate::playlists;
 
-pub async fn autoplaylist(ctx: &Ctx) {
-    set_default(ctx, ctx.str("name")).await;
+pub async fn handle(ctx: &Ctx, sub: &str) {
+    match sub {
+        "autoplaylist" => set_default(ctx, ctx.str("name").map(|n| n.strip_prefix("s:").unwrap_or(&n).to_string())).await,
+        "debug" => debug(ctx).await,
+        "eval" => eval(ctx).await,
+        "setavatar" => setavatar(ctx).await,
+        "setgame" => setgame(ctx).await,
+        "setname" => setname(ctx).await,
+        "setstatus" => setstatus(ctx).await,
+        "shutdown" => shutdown(ctx).await,
+        s if s.starts_with("serverplaylist") => playlist(ctx, s.trim_start_matches("serverplaylist").trim()).await,
+        _ => {
+            ctx.error("Unknown subcommand").await;
+        }
+    }
 }
 
 async fn set_default(ctx: &Ctx, name: Option<String>) {
@@ -32,7 +45,7 @@ async fn set_default(ctx: &Ctx, name: Option<String>) {
     }
 }
 
-pub async fn debug(ctx: &Ctx) {
+async fn debug(ctx: &Ctx) {
     let cfg = ctx.cfg();
     let ytv = ctx.bot.ytdl.version().await;
     let ffv = tokio::process::Command::new(ctx.bot.ytdl.ffmpeg())
@@ -56,10 +69,10 @@ pub async fn debug(ctx: &Ctx) {
     s.push_str(&format!("  id = {}\n  guilds = {}\n", cache.current_user().id, cache.guilds().len()));
     let playing = ctx.bot.players.iter().filter(|e| e.value().lock().current.is_some()).count();
     s.push_str(&format!("  players = {} (playing: {})\n```", ctx.bot.players.len(), playing));
-    ctx.send(Reply::text(s).ephemeral()).await;
+    ctx.send(Reply::text(s)).await;
 }
 
-pub async fn eval(ctx: &Ctx) {
+async fn eval(ctx: &Ctx) {
     if !ctx.cfg().eval {
         ctx.error("This command is disabled. Enable `eval = true` in config.toml to use it.").await;
         return;
@@ -87,11 +100,10 @@ pub async fn eval(ctx: &Ctx) {
     };
 }
 
-pub async fn playlist(ctx: &Ctx) {
+async fn playlist(ctx: &Ctx, sub: &str) {
     let dir = ctx.bot.playlists_dir();
-    let sub = ctx.subcommand().unwrap_or_default();
-    let name = ctx.str("name");
-    match sub.as_str() {
+    let name = ctx.str("name").map(|n| n.strip_prefix("s:").unwrap_or(&n).to_string());
+    match sub {
         "make" => {
             let n = name.unwrap_or_default().replace(char::is_whitespace, "_");
             if !playlists::valid_name(&n) {
@@ -155,7 +167,7 @@ pub async fn playlist(ctx: &Ctx) {
     }
 }
 
-pub async fn setavatar(ctx: &Ctx) {
+async fn setavatar(ctx: &Ctx) {
     let url = ctx.str("url").or_else(|| ctx.attachment("image").map(|a| a.url.clone()));
     let Some(url) = url else {
         ctx.error("Please provide an image URL or attach an image!").await;
@@ -176,7 +188,7 @@ pub async fn setavatar(ctx: &Ctx) {
     };
 }
 
-pub async fn setgame(ctx: &Ctx) {
+async fn setgame(ctx: &Ctx) {
     let title = ctx.str("title");
     let action = ctx.str("action").unwrap_or_else(|| "playing".into());
     let me = ctx.sctx.cache.current_user().name.clone();
@@ -207,7 +219,7 @@ pub async fn setgame(ctx: &Ctx) {
     ctx.success(text).await;
 }
 
-pub async fn setname(ctx: &Ctx) {
+async fn setname(ctx: &Ctx) {
     let name = ctx.str("name").unwrap_or_default();
     let old = ctx.sctx.cache.current_user().name.clone();
     let mut me = ctx.sctx.cache.current_user().clone();
@@ -217,7 +229,7 @@ pub async fn setname(ctx: &Ctx) {
     };
 }
 
-pub async fn setstatus(ctx: &Ctx) {
+async fn setstatus(ctx: &Ctx) {
     let s = ctx.str("status").unwrap_or_default();
     let Some(status) = parse_status(&s) else {
         ctx.error("Please include one of the following statuses: `ONLINE`, `IDLE`, `DND`, `INVISIBLE`").await;
@@ -227,7 +239,7 @@ pub async fn setstatus(ctx: &Ctx) {
     ctx.success(format!("Set the status to `{}`", s.to_uppercase())).await;
 }
 
-pub async fn shutdown(ctx: &Ctx) {
+async fn shutdown(ctx: &Ctx) {
     ctx.warning("Shutting down...").await;
     let gids: Vec<u64> = ctx.bot.players.iter().map(|e| *e.key()).collect();
     for g in gids {

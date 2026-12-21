@@ -6,11 +6,13 @@ mod commands;
 mod config;
 mod logbuf;
 mod lyrics;
+mod panel;
 mod playlists;
 mod queue;
 mod selftest;
 mod settings;
 mod update;
+mod userdata;
 mod util;
 mod web;
 mod ytdl;
@@ -24,8 +26,8 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use serenity::all::{
-    AutocompleteChoice, Client, ComponentInteraction, Context, CreateAutocompleteResponse, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, EventHandler, GatewayIntents, Guild, GuildId, Interaction,
+    AutocompleteChoice, Client, Context, CreateAutocompleteResponse, CreateInteractionResponse,
+    CreateMessage, EventHandler, GatewayIntents, Guild, Interaction,
     Permissions, Ready, UserId, VoiceState,
 };
 use songbird::{SerenityInit, Songbird};
@@ -74,9 +76,13 @@ impl EventHandler for Handler {
 
     async fn guild_create(&self, ctx: Context, guild: Guild, _is_new: Option<bool>) {
         let gid = guild.id;
-        match gid.set_commands(&ctx.http, commands::definitions()).await {
-            Ok(cmds) => tracing::info!("{} Slash-Commands auf '{}' registriert", cmds.len(), guild.name),
-            Err(e) => tracing::error!("Slash-Commands auf '{}' fehlgeschlagen: {e}", guild.name),
+        // MUSICBOT_DEV_GUILD=<id>: Befehle nur auf diesem Server registrieren (Entwicklung)
+        let dev = std::env::var("MUSICBOT_DEV_GUILD").ok().and_then(|v| v.parse::<u64>().ok());
+        if dev.map(|d| d == gid.get()).unwrap_or(true) {
+            match gid.set_commands(&ctx.http, commands::definitions()).await {
+                Ok(cmds) => tracing::info!("{} Slash-Commands auf '{}' registriert", cmds.len(), guild.name),
+                Err(e) => tracing::error!("Slash-Commands auf '{}' fehlgeschlagen: {e}", guild.name),
+            }
         }
         // Autoplaylist beim Start (wie Listener.onReady des Originals)
         if !self.autoplay_done.lock().insert(gid.get()) {
@@ -102,7 +108,10 @@ impl EventHandler for Handler {
             }
             Interaction::Autocomplete(ac) => autocomplete(&self.bot, &ctx, ac).await,
             // "m_…"-Buttons gehören zu laufenden Menüs (Collector)
-            Interaction::Component(ci) if ci.data.custom_id.starts_with("np_") => np_button(&self.bot, &ctx, ci).await,
+            Interaction::Component(ci) if ci.data.custom_id.starts_with("p_") => {
+                let bot = self.bot.clone();
+                tokio::spawn(async move { commands::player::panel_button(&bot, &ctx, ci).await });
+            }
             _ => {}
         }
     }
@@ -150,8 +159,20 @@ async fn autocomplete(bot: &Arc<Bot>, ctx: &Context, ac: serenity::all::CommandI
     let gid = ac.guild_id.map(|g| g.get()).unwrap_or(0);
     let mut choices: Vec<AutocompleteChoice> = Vec::new();
     let cut = |s: &str| util::truncate(s, 100);
-    match (ac.data.name.as_str(), focused.name) {
-        ("play" | "playnext" | "search", "query") => {
+    let sub = ac.data.options.first().map(|o| o.name.as_str()).unwrap_or("");
+    let lower = value.to_lowercase();
+    let server_lists = |choices: &mut Vec<AutocompleteChoice>, prefix: &str| {
+        for n in playlists::names(&bot.playlists_dir()).into_iter().filter(|n| n.to_lowercase().contains(&lower)).take(25) {
+            choices.push(AutocompleteChoice::new(cut(&format!("🖥 {n}")), cut(&format!("{prefix}{n}"))));
+        }
+    };
+    let own_lists = |choices: &mut Vec<AutocompleteChoice>| {
+        for (n, c) in bot.userplaylists.names(ac.user.id.get()).into_iter().filter(|(n, _)| n.to_lowercase().contains(&lower)) {
+            choices.push(AutocompleteChoice::new(cut(&format!("👤 {n} ({c})")), cut(&format!("u:{n}"))));
+        }
+    };
+    match (ac.data.name.as_str(), sub, focused.name) {
+        ("play" | "search", _, "query") => {
             if ytdl::looks_like_url(&value) {
                 if value.len() <= 100 {
                     choices.push(AutocompleteChoice::new(cut(&value), value.clone()));
@@ -165,17 +186,16 @@ async fn autocomplete(bot: &Arc<Bot>, ctx: &Context, ac: serenity::all::CommandI
                 }
             }
         }
-        ("play", "playlist") | ("autoplaylist", "name") | ("playlist", "name") => {
-            let lower = value.to_lowercase();
-            for n in playlists::names(&bot.playlists_dir()).into_iter().filter(|n| n.to_lowercase().contains(&lower)).take(25) {
-                choices.push(AutocompleteChoice::new(cut(&n), cut(&n)));
-            }
+        ("play", _, "playlist") | ("playlist", "play", "name") => {
+            own_lists(&mut choices);
+            server_lists(&mut choices, "s:");
         }
-        ("remove", "position") => {
+        ("playlist", _, "name") => own_lists(&mut choices),
+        ("owner", _, "name") => server_lists(&mut choices, ""),
+        ("queue", "remove", "position") => {
             choices.push(AutocompleteChoice::new("ALL – all of your songs", "ALL"));
             let p = bot.player(gid);
             let pl = p.lock();
-            let lower = value.to_lowercase();
             for (i, t) in pl.queue.list.iter().enumerate() {
                 let label = format!("{}. {}", i + 1, t.info.title);
                 if lower.is_empty() || label.to_lowercase().contains(&lower) {
@@ -194,88 +214,14 @@ async fn autocomplete(bot: &Arc<Bot>, ctx: &Context, ac: serenity::all::CommandI
         .await;
 }
 
-fn member_is_dj(bot: &Bot, gid: u64, ci: &ComponentInteraction) -> bool {
-    if bot.is_owner(ci.user.id) {
-        return true;
-    }
-    let Some(m) = ci.member.as_ref() else { return false };
-    if m.permissions.map(|p| p.contains(Permissions::MANAGE_GUILD)).unwrap_or(false) {
-        return true;
-    }
-    let role = bot.settings.get(gid).dj_role_id;
-    role != 0 && (role == gid || m.roles.iter().any(|r| r.get() == role))
-}
-
-/// Buttons unter der Now-Playing-Nachricht.
-async fn np_button(bot: &Arc<Bot>, ctx: &Context, ci: ComponentInteraction) {
-    let Some(gid) = ci.guild_id.map(|g| g.get()) else { return };
-    let cfg = bot.cfg();
-    let ephemeral = |text: String| {
-        CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(util::filter(&text)).ephemeral(true))
-    };
-    let in_channel = {
-        let bot_ch = bot.bot_voice_channel(gid);
-        let user_ch = ctx.cache.guild(GuildId::new(gid)).and_then(|g| g.voice_states.get(&ci.user.id).and_then(|v| v.channel_id));
-        bot_ch.is_some() && bot_ch == user_ch
-    };
-    let resp = match ci.data.custom_id.as_str() {
-        "np_queue" => {
-            let (head, embed, _) = commands::music::queue_page(bot, gid, 1);
-            CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(head).embed(embed).ephemeral(true))
-        }
-        _ if !bot.is_playing(gid) => ephemeral(format!("{} There must be music playing to use that!", cfg.error)),
-        "np_pause" => {
-            if !member_is_dj(bot, gid, &ci) {
-                ephemeral(format!("{} Only DJs can pause or resume the player!", cfg.error))
-            } else {
-                let paused = bot.player(gid).lock().paused;
-                bot.set_paused(gid, !paused);
-                match bot.now_playing(gid).await {
-                    Some((c, e)) => CreateInteractionResponse::UpdateMessage(
-                        CreateInteractionResponseMessage::new().content(c).embed(e).components(bot.np_buttons(gid)),
-                    ),
-                    None => CreateInteractionResponse::Acknowledge,
-                }
-            }
-        }
-        "np_skip" => {
-            if !in_channel {
-                ephemeral(format!("{} You must be listening in the bot's voice channel to use that!", cfg.error))
-            } else {
-                let msg = commands::music::skip_logic(bot, gid, ci.user.id.get(), ctx);
-                CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(util::filter(&msg)))
-            }
-        }
-        "np_stop" => {
-            if !member_is_dj(bot, gid, &ci) {
-                ephemeral(format!("{} Only DJs can stop the player!", cfg.error))
-            } else {
-                bot.stop_and_clear(gid);
-                bot.leave(gid).await;
-                bot.np_messages.remove(&gid);
-                CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(format!(
-                    "{} The player has stopped and the queue has been cleared.",
-                    cfg.success
-                )))
-            }
-        }
-        _ => CreateInteractionResponse::Acknowledge,
-    };
-    if let Err(e) = ci.create_response(&ctx.http, resp).await {
-        tracing::warn!("Button-Antwort fehlgeschlagen: {e}");
-    }
-}
-
 fn start_background_tasks(bot: Arc<Bot>) {
-    // Now-Playing-Nachrichten + Alone-Timer alle 5 Sekunden
+    // Player-Panels + Alone-Timer alle 5 Sekunden
     let b = bot.clone();
     tokio::spawn(async move {
         let mut iv = tokio::time::interval(Duration::from_secs(5));
         loop {
             iv.tick().await;
-            if !b.cfg().npimages {
-                b.update_np_messages().await;
-            }
+            b.update_panels().await;
             b.alone_tick().await;
         }
     });
@@ -320,6 +266,7 @@ fn base_dir() -> PathBuf {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let base = base_dir();
+    let _ = update::exe_path();
     if std::env::args().nth(1).as_deref() == Some("version") {
         println!("{}", update::version_string());
         return Ok(());
@@ -361,7 +308,9 @@ async fn main() -> anyhow::Result<()> {
         ctx: RwLock::new(None),
         owner_id: AtomicU64::new(cfg.owner),
         http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?,
-        np_messages: DashMap::new(),
+        panels: DashMap::new(),
+        panel_last: DashMap::new(),
+        userplaylists: userdata::UserPlaylists::load(base.join("userplaylists.json")),
         alone_since: DashMap::new(),
         logs,
         started: Instant::now(),

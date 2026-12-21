@@ -81,7 +81,7 @@ pub fn apply_zip(base: &Path, data: &[u8]) -> Result<UpdateResult, String> {
         copy_dir(&src_dir, &dst).map_err(|e| format!("source/: {e}"))?;
     }
     // Laufendes Programm ersetzen (unter Linux darf eine laufende Datei per rename ersetzt werden)
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe_path().ok_or("Programmpfad unbekannt")?;
     let tmp = exe.with_extension("new");
     std::fs::copy(&new_bin, &tmp).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -131,11 +131,23 @@ pub fn restart_self() -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = exe_path() {
             let err = Command::new(exe).args(std::env::args().skip(1)).exec();
             tracing::error!("Neustart per exec fehlgeschlagen: {err}");
         }
     }
     // Fallback: beenden – systemd (Restart=on-failure) startet neu
     std::process::exit(75);
+}
+
+static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Programmpfad, beim Start gemerkt: nach einem Update zeigt `current_exe` unter Linux auf
+/// „… (deleted)“, der gespeicherte Pfad dagegen auf die neue Datei.
+pub fn exe_path() -> Option<std::path::PathBuf> {
+    EXE.get_or_init(|| std::env::current_exe().ok().map(|p| {
+        let s = p.to_string_lossy();
+        std::path::PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_string())
+    }))
+    .clone()
 }

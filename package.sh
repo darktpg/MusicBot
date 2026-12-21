@@ -10,6 +10,12 @@ VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 NAME="MusicBot-v$VERSION"
 echo "==> Release $NAME"
 
+# Dashboard bauen (web/ → static/index.html). Ohne npm wird die eingecheckte static/index.html verwendet.
+if command -v npm >/dev/null; then
+  echo "==> Baue Dashboard"
+  (cd web && npm ci --silent && npm run build --silent)
+fi
+
 cargo test --quiet
 for t in x86_64 aarch64; do
   echo "==> Baue $t"

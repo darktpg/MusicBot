@@ -1,6 +1,7 @@
-//! DJ-Befehle: forceremove, forceskip, movetrack, pause, resume, playnext, repeat, skipto, stop, volume.
+//! DJ-Befehle: /queue move|clear|skipto|removeuser, /player pause|resume|stop|forceskip|volume|repeat|autoplay.
 
-use super::{Ctx, Reply};
+use super::music::touch_panel;
+use super::Ctx;
 use crate::queue::RepeatMode;
 use crate::util::{escape_md, volume_icon};
 
@@ -18,6 +19,7 @@ pub async fn forceremove(ctx: &Ctx) {
         return;
     }
     let count = p.lock().queue.remove_all(target.id.get());
+    touch_panel(&ctx.bot, ctx.gid);
     if count == 0 {
         ctx.warning(format!("**{}** doesn't have any songs in the queue!", target.name)).await;
     } else {
@@ -61,7 +63,23 @@ pub async fn movetrack(ctx: &Ctx) {
         }
     }
     let title = p.lock().queue.move_item(from as usize - 1, to as usize - 1).info.title.clone();
+    touch_panel(&ctx.bot, ctx.gid);
     ctx.success(format!("Moved **{}** from position `{}` to `{}`.", escape_md(&title), from, to)).await;
+}
+
+pub async fn clear(ctx: &Ctx) {
+    if !ctx.dj_check().await || !ctx.music_check(true, false).await {
+        return;
+    }
+    let n = {
+        let p = ctx.bot.player(ctx.gid);
+        let mut pl = p.lock();
+        let n = pl.queue.len();
+        pl.queue.clear();
+        n
+    };
+    touch_panel(&ctx.bot, ctx.gid);
+    ctx.success(format!("Removed **{n}** entries from the queue.")).await;
 }
 
 pub async fn pause(ctx: &Ctx) {
@@ -69,15 +87,12 @@ pub async fn pause(ctx: &Ctx) {
         return;
     }
     if ctx.bot.player(ctx.gid).lock().paused {
-        ctx.warning("The player is already paused! Use `/resume` or `/play` to unpause!").await;
+        ctx.warning("The player is already paused! Use `/player resume` or ⏯ to unpause!").await;
         return;
     }
     ctx.bot.set_paused(ctx.gid, true);
-    ctx.success(format!(
-        "Paused **{}**. Type `/resume` or `/play` to unpause!",
-        escape_md(&ctx.bot.current_title(ctx.gid).unwrap_or_default())
-    ))
-    .await;
+    touch_panel(&ctx.bot, ctx.gid);
+    ctx.success(format!("Paused **{}**.", escape_md(&ctx.bot.current_title(ctx.gid).unwrap_or_default()))).await;
 }
 
 pub async fn resume(ctx: &Ctx) {
@@ -89,24 +104,8 @@ pub async fn resume(ctx: &Ctx) {
         return;
     }
     ctx.bot.set_paused(ctx.gid, false);
+    touch_panel(&ctx.bot, ctx.gid);
     ctx.success(format!("Resumed **{}**.", escape_md(&ctx.bot.current_title(ctx.gid).unwrap_or_default()))).await;
-}
-
-pub async fn playnext(ctx: &Ctx) {
-    if !ctx.dj_check().await || !ctx.music_check(false, true).await {
-        return;
-    }
-    let input = match (ctx.str("query"), ctx.attachment("file")) {
-        (Some(q), _) => super::music::prepare_input(ctx, &q),
-        (None, Some(f)) => f.url.clone(),
-        _ => {
-            ctx.warning("Please include a song title or URL!").await;
-            return;
-        }
-    };
-    ctx.defer().await;
-    ctx.edit(Reply::text(format!("{} Loading... `[{}]`", ctx.cfg().loading, input))).await;
-    super::music::load_and_queue(ctx, &input, true).await;
 }
 
 pub async fn repeat(ctx: &Ctx) {
@@ -122,16 +121,29 @@ pub async fn repeat(ctx: &Ctx) {
                 RepeatMode::Off
             }
         }
-        Some("off") | Some("false") => RepeatMode::Off,
-        Some("all") | Some("on") | Some("true") => RepeatMode::All,
-        Some("single") | Some("one") => RepeatMode::Single,
-        Some(_) => {
-            ctx.error("Valid options are `off`, `all` or `single` (or leave empty to toggle between `off` and `all`)").await;
-            return;
-        }
+        Some("off") => RepeatMode::Off,
+        Some("all") => RepeatMode::All,
+        Some(_) => RepeatMode::Single,
     };
     ctx.bot.settings.update(ctx.gid, |s| s.repeat_mode = value);
+    touch_panel(&ctx.bot, ctx.gid);
     ctx.success(format!("Repeat mode is now `{}`", value.name())).await;
+}
+
+pub async fn autoplay(ctx: &Ctx) {
+    if !ctx.dj_check().await {
+        return;
+    }
+    let current = ctx.bot.settings.get(ctx.gid).autoplay;
+    let value = ctx.bool("enabled").unwrap_or(!current);
+    ctx.bot.settings.update(ctx.gid, |s| s.autoplay = value);
+    touch_panel(&ctx.bot, ctx.gid);
+    ctx.success(if value {
+        "📻 Autoplay ist **an** – wenn die Warteschlange leer ist, laufen ähnliche Songs weiter."
+    } else {
+        "📻 Autoplay ist **aus**."
+    })
+    .await;
 }
 
 pub async fn skipto(ctx: &Ctx) {
@@ -160,6 +172,7 @@ pub async fn stop(ctx: &Ctx) {
     }
     ctx.bot.stop_and_clear(ctx.gid);
     ctx.bot.leave(ctx.gid).await;
+    touch_panel(&ctx.bot, ctx.gid);
     ctx.success("The player has stopped and the queue has been cleared.").await;
 }
 
@@ -168,16 +181,15 @@ pub async fn volume(ctx: &Ctx) {
         return;
     }
     let vol = ctx.bot.player(ctx.gid).lock().volume;
-    match ctx.int("volume") {
+    match ctx.int("level") {
         None => {
             ctx.reply(format!("{} Current volume is `{}`", volume_icon(vol), vol)).await;
         }
-        Some(n) if !(0..=150).contains(&n) => {
-            ctx.error("Volume must be a valid integer between 0 and 150!").await;
-        }
         Some(n) => {
-            ctx.bot.set_volume(ctx.gid, n as u32);
-            ctx.reply(format!("{} Volume changed from `{}` to `{}`", volume_icon(n as u32), vol, n)).await;
+            let n = n.clamp(0, 150) as u32;
+            ctx.bot.set_volume(ctx.gid, n);
+            touch_panel(&ctx.bot, ctx.gid);
+            ctx.reply(format!("{} Volume changed from `{}` to `{}`", volume_icon(n), vol, n)).await;
         }
     }
 }

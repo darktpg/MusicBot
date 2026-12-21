@@ -1,19 +1,23 @@
-//! Slash-Command-Schicht: Kontext, Antworten, Berechtigungen, Registrierung, Dispatch.
+//! Slash-Command-Schicht (v2): Kontext, Antworten (standardmäßig nur für den Nutzer sichtbar),
+//! Berechtigungen, Registrierung der gruppierten Befehle, Dispatch.
 
 pub mod admin;
+pub mod context;
 pub mod dj;
 pub mod music;
 pub mod owner;
+pub mod player;
+pub mod playlist;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use serenity::all::{
-    Attachment, ButtonStyle, ChannelId, CommandInteraction, CommandOptionType, ComponentInteraction, Context,
-    CreateActionRow, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Message,
-    PartialChannel, Permissions, ResolvedValue, Role, User,
+    Attachment, ButtonStyle, ChannelId, ChannelType, CommandInteraction, CommandOptionType, CommandType,
+    ComponentInteraction, Context, CreateActionRow, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+    EditInteractionResponse, GuildId, Message, Permissions, ResolvedOption, ResolvedValue, User,
 };
 
 use crate::bot::Bot;
@@ -37,13 +41,19 @@ pub struct Ctx {
     state: Mutex<RespState>,
 }
 
-/// Eine Antwort (Text, Embeds, Buttons).
-#[derive(Default, Clone)]
+/// Eine Antwort. **Standard: ephemeral** (nur der Auslöser sieht sie) – öffentlich ist nur das Panel.
+#[derive(Clone)]
 pub struct Reply {
     pub content: Option<String>,
     pub embeds: Vec<CreateEmbed>,
     pub components: Option<Vec<CreateActionRow>>,
     pub ephemeral: bool,
+}
+
+impl Default for Reply {
+    fn default() -> Self {
+        Self { content: None, embeds: vec![], components: None, ephemeral: true }
+    }
 }
 
 impl Reply {
@@ -58,10 +68,6 @@ impl Reply {
         self.components = Some(c);
         self
     }
-    pub fn ephemeral(mut self) -> Self {
-        self.ephemeral = true;
-        self
-    }
     pub fn to_message(&self) -> CreateInteractionResponseMessage {
         let mut m = CreateInteractionResponseMessage::new().ephemeral(self.ephemeral).embeds(self.embeds.clone());
         if let Some(c) = &self.content {
@@ -73,10 +79,31 @@ impl Reply {
         m
     }
     pub fn to_edit(&self) -> EditInteractionResponse {
-        let mut m = EditInteractionResponse::new().embeds(self.embeds.clone());
-        m = m.content(self.content.clone().unwrap_or_default());
-        m = m.components(self.components.clone().unwrap_or_default());
-        m
+        EditInteractionResponse::new()
+            .embeds(self.embeds.clone())
+            .content(self.content.clone().unwrap_or_default())
+            .components(self.components.clone().unwrap_or_default())
+    }
+}
+
+/// Flacht Subcommand-Gruppen ab: liefert (Pfad, innere Optionen).
+fn flatten<'a>(mut opts: Vec<ResolvedOption<'a>>) -> (Vec<String>, Vec<ResolvedOption<'a>>) {
+    let mut path = Vec::new();
+    loop {
+        let next = match opts.first() {
+            Some(o) => match &o.value {
+                ResolvedValue::SubCommand(inner) | ResolvedValue::SubCommandGroup(inner) => {
+                    path.push(o.name.to_string());
+                    Some(inner.clone())
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        match next {
+            Some(inner) => opts = inner,
+            None => return (path, opts),
+        }
     }
 }
 
@@ -104,27 +131,16 @@ impl Ctx {
 
     pub fn requester(&self) -> Requester {
         let u = self.user();
-        Requester {
-            id: u.id.get(),
-            name: u.global_name.clone().unwrap_or_else(|| u.name.clone()),
-            avatar: Some(u.face()),
-        }
+        Requester { id: u.id.get(), name: u.global_name.clone().unwrap_or_else(|| u.name.clone()), avatar: Some(u.face()) }
     }
 
-    /// Optionen (bei Subcommands die inneren).
-    fn value(&self, name: &str) -> Option<ResolvedValue<'_>> {
-        let opts = self.cmd.data.options();
-        let opts = match opts.first().map(|o| &o.value) {
-            Some(ResolvedValue::SubCommand(inner)) => inner.clone(),
-            _ => opts,
-        };
-        opts.into_iter().find(|o| o.name == name).map(|o| o.value)
+    /// Pfad der Unterbefehle, z.B. "remove" oder "playlist make".
+    pub fn sub(&self) -> String {
+        flatten(self.cmd.data.options()).0.join(" ")
     }
-    pub fn subcommand(&self) -> Option<String> {
-        self.cmd.data.options().first().and_then(|o| match o.value {
-            ResolvedValue::SubCommand(_) => Some(o.name.to_string()),
-            _ => None,
-        })
+
+    fn value(&self, name: &str) -> Option<ResolvedValue<'_>> {
+        flatten(self.cmd.data.options()).1.into_iter().find(|o| o.name == name).map(|o| o.value)
     }
     pub fn str(&self, name: &str) -> Option<String> {
         match self.value(name)? {
@@ -138,21 +154,15 @@ impl Ctx {
             _ => None,
         }
     }
+    pub fn bool(&self, name: &str) -> Option<bool> {
+        match self.value(name)? {
+            ResolvedValue::Boolean(b) => Some(b),
+            _ => None,
+        }
+    }
     pub fn user_opt(&self, name: &str) -> Option<User> {
         match self.value(name)? {
             ResolvedValue::User(u, _) => Some(u.clone()),
-            _ => None,
-        }
-    }
-    pub fn channel(&self, name: &str) -> Option<PartialChannel> {
-        match self.value(name)? {
-            ResolvedValue::Channel(c) => Some(c.clone()),
-            _ => None,
-        }
-    }
-    pub fn role(&self, name: &str) -> Option<Role> {
-        match self.value(name)? {
-            ResolvedValue::Role(r) => Some(r.clone()),
             _ => None,
         }
     }
@@ -163,35 +173,35 @@ impl Ctx {
         }
     }
 
-    /// "Bot denkt nach…" – für alles, was länger als 3s dauern kann.
+    /// "Bot denkt nach…" (ephemeral) – für alles, was länger als 3 s dauern kann.
     pub async fn defer(&self) {
         if *self.state.lock() != RespState::None {
             return;
         }
         let r = self
             .cmd
-            .create_response(&self.sctx.http, CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new()))
+            .create_response(
+                &self.sctx.http,
+                CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true)),
+            )
             .await;
         if r.is_ok() {
             *self.state.lock() = RespState::Deferred;
         }
     }
 
-    /// Antwort senden; gibt die Nachricht zurück (für Menüs / Now-Playing-Updates).
+    /// Antwort senden; gibt die Nachricht zurück (für Menüs).
     pub async fn send(&self, reply: Reply) -> Option<Message> {
         let state = *self.state.lock();
         let http = &self.sctx.http;
         let res = match state {
-            RespState::None => {
-                let r = self.cmd.create_response(http, CreateInteractionResponse::Message(reply.to_message())).await;
-                match r {
-                    Ok(()) => {
-                        *self.state.lock() = RespState::Done;
-                        self.cmd.get_response(http).await
-                    }
-                    Err(e) => Err(e),
+            RespState::None => match self.cmd.create_response(http, CreateInteractionResponse::Message(reply.to_message())).await {
+                Ok(()) => {
+                    *self.state.lock() = RespState::Done;
+                    self.cmd.get_response(http).await
                 }
-            }
+                Err(e) => Err(e),
+            },
             RespState::Deferred => {
                 *self.state.lock() = RespState::Done;
                 self.cmd.edit_response(http, reply.to_edit()).await
@@ -226,7 +236,11 @@ impl Ctx {
     }
 
     pub async fn reply(&self, text: impl Into<String>) -> Option<Message> {
-        self.send(Reply::text(text)).await
+        let t = text.into();
+        if *self.state.lock() == RespState::Deferred {
+            return self.edit(Reply::text(t)).await;
+        }
+        self.send(Reply::text(t)).await
     }
     pub async fn success(&self, text: impl AsRef<str>) -> Option<Message> {
         let e = self.cfg().success;
@@ -236,16 +250,9 @@ impl Ctx {
         let e = self.cfg().warning;
         self.reply(format!("{e} {}", text.as_ref())).await
     }
-    /// Fehler: wenn möglich nur für den Aufrufer sichtbar.
     pub async fn error(&self, text: impl AsRef<str>) -> Option<Message> {
         let e = self.cfg().error;
-        let ephemeral = *self.state.lock() == RespState::None;
-        let mut r = Reply::text(format!("{e} {}", text.as_ref()));
-        r.ephemeral = ephemeral;
-        if *self.state.lock() == RespState::Deferred {
-            return self.edit(r).await;
-        }
-        self.send(r).await
+        self.reply(format!("{e} {}", text.as_ref())).await
     }
 
     pub fn is_owner(&self) -> bool {
@@ -262,69 +269,18 @@ impl Ctx {
 
     /// checkDJPermission des Originals.
     pub fn is_dj(&self) -> bool {
-        if self.is_owner() || self.gid == 0 || self.member_perms().contains(Permissions::MANAGE_GUILD) {
-            return true;
-        }
-        let role = self.bot.settings.get(self.gid).dj_role_id;
-        if role == 0 {
-            return false;
-        }
-        role == self.gid
-            || self.cmd.member.as_ref().map(|m| m.roles.iter().any(|r| r.get() == role)).unwrap_or(false)
+        dj_allowed(&self.bot, self.gid, self.cmd.user.id.get(), self.member_perms(), self.cmd.member.as_ref().map(|m| m.roles.as_slice()))
     }
 
     /// Prüfungen für Musik-Befehle (MusicCommand.execute des Originals).
     pub async fn music_check(&self, be_playing: bool, be_listening: bool) -> bool {
-        let settings = self.bot.settings.get(self.gid);
-        if settings.text_channel_id != 0 && self.channel_id().get() != settings.text_channel_id {
-            self.error(format!("You can only use that command in <#{}>!", settings.text_channel_id)).await;
-            return false;
-        }
-        if be_playing && !self.bot.is_playing(self.gid) {
-            self.error("There must be music playing to use that!").await;
-            return false;
-        }
-        if be_listening {
-            let current = self
-                .bot
-                .bot_voice_channel(self.gid)
-                .or_else(|| (settings.voice_channel_id != 0).then(|| ChannelId::new(settings.voice_channel_id)));
-            let (user_vc, deaf, afk) = {
-                match self.sctx.cache.guild(self.guild_id()) {
-                    Some(g) => {
-                        let vs = g.voice_states.get(&self.cmd.user.id);
-                        (
-                            vs.and_then(|v| v.channel_id),
-                            vs.map(|v| v.deaf || v.self_deaf).unwrap_or(false),
-                            g.afk_metadata.as_ref().map(|a| a.afk_channel_id),
-                        )
-                    }
-                    None => (None, false, None),
-                }
-            };
-            let where_ = current.map(|c| format!("<#{c}>")).unwrap_or_else(|| "a voice channel".into());
-            match user_vc {
-                Some(vc) if !deaf && current.map(|c| c == vc).unwrap_or(true) => {
-                    if afk == Some(vc) {
-                        self.error("You cannot use that command in an AFK channel!").await;
-                        return false;
-                    }
-                    if !self.bot.in_voice(self.gid) {
-                        if let Err(e) = self.bot.join(self.gid, vc).await {
-                            tracing::warn!("Join fehlgeschlagen: {e}");
-                            self.error(format!("I am unable to connect to <#{vc}>!")).await;
-                            return false;
-                        }
-                    }
-                }
-                _ => {
-                    self.error(format!("You must be listening in {where_} to use that!")).await;
-                    return false;
-                }
+        match music_check(&self.bot, &self.sctx, self.gid, self.cmd.user.id, self.channel_id(), be_playing, be_listening).await {
+            Ok(()) => true,
+            Err(msg) => {
+                self.error(msg).await;
+                false
             }
         }
-        self.bot.player(self.gid).lock().last_channel = Some(self.channel_id());
-        true
     }
 
     pub async fn dj_check(&self) -> bool {
@@ -335,10 +291,72 @@ impl Ctx {
             false
         }
     }
+
 }
 
-/// Wartet auf einen Button-Klick des Aufrufers auf `msg`. Andere bekommen einen Hinweis.
-pub async fn wait_button(sctx: &Context, msg: &Message, user: u64, timeout: Duration) -> Option<ComponentInteraction> {
+/// DJ-Recht: Owner, "Server verwalten" oder DJ-Rolle (Rolle = @everyone erlaubt allen).
+pub fn dj_allowed(bot: &Bot, gid: u64, uid: u64, perms: Permissions, roles: Option<&[serenity::all::RoleId]>) -> bool {
+    if uid == bot.owner() || gid == 0 || perms.contains(Permissions::MANAGE_GUILD) {
+        return true;
+    }
+    let role = bot.settings.get(gid).dj_role_id;
+    role != 0 && (role == gid || roles.map(|r| r.iter().any(|r| r.get() == role)).unwrap_or(false))
+}
+
+/// Musik-Checks, gemeinsam für Befehle, Buttons und Kontextmenü. `Err` = Fehlermeldung.
+pub async fn music_check(
+    bot: &Arc<Bot>,
+    sctx: &Context,
+    gid: u64,
+    user: serenity::all::UserId,
+    channel: ChannelId,
+    be_playing: bool,
+    be_listening: bool,
+) -> Result<(), String> {
+    let settings = bot.settings.get(gid);
+    if settings.text_channel_id != 0 && channel.get() != settings.text_channel_id {
+        return Err(format!("You can only use that command in <#{}>!", settings.text_channel_id));
+    }
+    if be_playing && !bot.is_playing(gid) {
+        return Err("There must be music playing to use that!".into());
+    }
+    if be_listening {
+        let current = bot
+            .bot_voice_channel(gid)
+            .or_else(|| (settings.voice_channel_id != 0).then(|| ChannelId::new(settings.voice_channel_id)));
+        let (user_vc, deaf, afk) = match sctx.cache.guild(GuildId::new(gid)) {
+            Some(g) => {
+                let vs = g.voice_states.get(&user);
+                (
+                    vs.and_then(|v| v.channel_id),
+                    vs.map(|v| v.deaf || v.self_deaf).unwrap_or(false),
+                    g.afk_metadata.as_ref().map(|a| a.afk_channel_id),
+                )
+            }
+            None => (None, false, None),
+        };
+        let where_ = current.map(|c| format!("<#{c}>")).unwrap_or_else(|| "a voice channel".into());
+        match user_vc {
+            Some(vc) if !deaf && current.map(|c| c == vc).unwrap_or(true) => {
+                if afk == Some(vc) {
+                    return Err("You cannot use that command in an AFK channel!".into());
+                }
+                if !bot.in_voice(gid) {
+                    if let Err(e) = bot.join(gid, vc).await {
+                        tracing::warn!("Join fehlgeschlagen: {e}");
+                        return Err(format!("I am unable to connect to <#{vc}>!"));
+                    }
+                }
+            }
+            _ => return Err(format!("You must be listening in {where_} to use that!")),
+        }
+    }
+    bot.player(gid).lock().last_channel = Some(channel);
+    Ok(())
+}
+
+/// Wartet auf eine Komponenten-Interaktion des Aufrufers auf `msg`. Andere bekommen einen Hinweis.
+pub async fn wait_component(sctx: &Context, msg: &Message, user: u64, timeout: Duration) -> Option<ComponentInteraction> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -352,9 +370,7 @@ pub async fn wait_button(sctx: &Context, msg: &Message, user: u64, timeout: Dura
         let _ = ci
             .create_response(
                 &sctx.http,
-                CreateInteractionResponse::Message(
-                    CreateInteractionResponseMessage::new().content("This menu is not for you.").ephemeral(true),
-                ),
+                CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content("This menu is not for you.").ephemeral(true)),
             )
             .await;
     }
@@ -371,313 +387,214 @@ pub fn button(id: &str, label: &str, style: ButtonStyle) -> CreateButton {
 fn opt(kind: CommandOptionType, name: &str, desc: &str, required: bool) -> CreateCommandOption {
     CreateCommandOption::new(kind, name, desc).required(required)
 }
+fn sub(name: &str, desc: &str) -> CreateCommandOption {
+    CreateCommandOption::new(CommandOptionType::SubCommand, name, desc)
+}
 
 pub fn definitions() -> Vec<CreateCommand> {
     use CommandOptionType as T;
-    let admin = Permissions::MANAGE_GUILD;
-    let owner = Permissions::ADMINISTRATOR;
+    let repeat = || {
+        opt(T::String, "mode", "empty = toggle off/all", false)
+            .add_string_choice("off", "off")
+            .add_string_choice("all", "all")
+            .add_string_choice("single", "single")
+    };
     vec![
-        // General
-        CreateCommand::new("help").description("shows all commands"),
-        CreateCommand::new("settings").description("shows the bots settings"),
-        // Music
         CreateCommand::new("play")
-            .description("plays the provided song (title, URL or file) – or a playlist")
-            .add_option(opt(T::String, "query", "song title or URL (YouTube, SoundCloud, …)", false).set_autocomplete(true))
-            .add_option(opt(T::Attachment, "file", "audio file to play", false))
-            .add_option(opt(T::String, "playlist", "plays the provided playlist", false).set_autocomplete(true)),
-        CreateCommand::new("playlists").description("shows the available playlists"),
-        CreateCommand::new("nowplaying").description("shows the song that is currently playing"),
-        CreateCommand::new("queue")
-            .description("shows the current queue")
-            .add_option(opt(T::Integer, "page", "page number", false).min_int_value(1)),
-        CreateCommand::new("remove")
-            .description("removes a song from the queue")
-            .add_option(opt(T::String, "position", "position in the queue, or ALL for all your songs", true).set_autocomplete(true)),
+            .description("Spielt einen Song, Link, Datei oder eine Playlist")
+            .add_option(opt(T::String, "query", "Songtitel oder Link (YouTube, SoundCloud, …)", false).set_autocomplete(true))
+            .add_option(opt(T::Attachment, "file", "Audiodatei", false))
+            .add_option(opt(T::String, "playlist", "Playlist abspielen (deine oder Server-Playlist)", false).set_autocomplete(true))
+            .add_option(opt(T::Boolean, "next", "Als Nächstes spielen (DJ)", false)),
         CreateCommand::new("search")
-            .description("searches Youtube for a provided query")
-            .add_option(opt(T::String, "query", "search query", true).set_autocomplete(true)),
-        CreateCommand::new("scsearch")
-            .description("searches Soundcloud for a provided query")
-            .add_option(opt(T::String, "query", "search query", true)),
-        CreateCommand::new("seek")
-            .description("seeks the current song")
-            .add_option(opt(T::String, "time", "[+ | -] <HH:MM:SS | MM:SS | SS> or <0h0m0s | 0m0s | 0s>", true)),
-        CreateCommand::new("shuffle").description("shuffles songs you have added"),
-        CreateCommand::new("skip").description("votes to skip the current song"),
-        CreateCommand::new("lyrics")
-            .description("shows the lyrics of a song")
-            .add_option(opt(T::String, "song", "song name (default: current song)", false)),
-        // Admin
-        CreateCommand::new("queuetype")
-            .description("changes the queue type")
-            .default_member_permissions(admin)
-            .add_option(opt(T::String, "type", "queue type", false).add_string_choice("linear", "linear").add_string_choice("fair", "fair")),
-        CreateCommand::new("setdj")
-            .description("sets the DJ role for certain music commands (empty = NONE)")
-            .default_member_permissions(admin)
-            .add_option(opt(T::Role, "role", "DJ role – leave empty to clear", false)),
-        CreateCommand::new("setskip")
-            .description("sets a server-specific skip percentage")
-            .default_member_permissions(admin)
-            .add_option(opt(T::Integer, "percent", "0 - 100", true).min_int_value(0).max_int_value(100)),
-        CreateCommand::new("settc")
-            .description("sets the text channel for music commands (empty = NONE)")
-            .default_member_permissions(admin)
-            .add_option(opt(T::Channel, "channel", "text channel – leave empty to clear", false).channel_types(vec![serenity::all::ChannelType::Text])),
-        CreateCommand::new("setvc")
-            .description("sets the voice channel for playing music (empty = NONE)")
-            .default_member_permissions(admin)
+            .description("Sucht auf YouTube oder SoundCloud – Treffer per Auswahlmenü hinzufügen")
+            .add_option(opt(T::String, "query", "Suchbegriff", true).set_autocomplete(true))
+            .add_option(opt(T::String, "source", "Quelle", false).add_string_choice("YouTube", "youtube").add_string_choice("SoundCloud", "soundcloud")),
+        CreateCommand::new("skip").description("Stimmt fürs Überspringen des aktuellen Songs (eigene Songs sofort)"),
+        CreateCommand::new("queue")
+            .description("Warteschlange anzeigen und bearbeiten")
+            .add_option(sub("show", "Warteschlange anzeigen").add_sub_option(opt(T::Integer, "page", "Seite", false).min_int_value(1)))
+            .add_option(sub("remove", "Song entfernen (eigene; DJs alle)").add_sub_option(opt(T::String, "position", "Position oder ALL für alle deine Songs", true).set_autocomplete(true)))
             .add_option(
-                opt(T::Channel, "channel", "voice channel – leave empty to clear", false)
-                    .channel_types(vec![serenity::all::ChannelType::Voice, serenity::all::ChannelType::Stage]),
-            ),
-        // DJ
-        CreateCommand::new("forceremove")
-            .description("removes all entries by a user from the queue")
-            .add_option(opt(T::User, "user", "user", true)),
-        CreateCommand::new("forceskip").description("skips the current song"),
-        CreateCommand::new("movetrack")
-            .description("move a track in the current queue to a different position")
-            .add_option(opt(T::Integer, "from", "from position", true).min_int_value(1))
-            .add_option(opt(T::Integer, "to", "to position", true).min_int_value(1)),
-        CreateCommand::new("pause").description("pauses the current song"),
-        CreateCommand::new("resume").description("resumes the paused song"),
-        CreateCommand::new("playnext")
-            .description("plays a single song next")
-            .add_option(opt(T::String, "query", "song title or URL", false).set_autocomplete(true))
-            .add_option(opt(T::Attachment, "file", "audio file", false)),
-        CreateCommand::new("repeat")
-            .description("re-adds music to the queue when finished")
-            .add_option(
-                opt(T::String, "mode", "empty = toggle off/all", false)
-                    .add_string_choice("off", "off")
-                    .add_string_choice("all", "all")
-                    .add_string_choice("single", "single"),
-            ),
-        CreateCommand::new("skipto")
-            .description("skips to the specified song")
-            .add_option(opt(T::Integer, "position", "position", true).min_int_value(1)),
-        CreateCommand::new("stop").description("stops the current song and clears the queue"),
-        CreateCommand::new("volume")
-            .description("sets or shows volume")
-            .add_option(opt(T::Integer, "volume", "0-150", false).min_int_value(0).max_int_value(150)),
-        // Owner
-        CreateCommand::new("autoplaylist")
-            .description("sets the default playlist for the server (owner)")
-            .default_member_permissions(owner)
-            .add_option(opt(T::String, "name", "playlist name – leave empty for NONE", false).set_autocomplete(true)),
-        CreateCommand::new("debug").description("shows debug info (owner)").default_member_permissions(owner),
-        CreateCommand::new("eval")
-            .description("evaluates rhai code (owner, must be enabled in config)")
-            .default_member_permissions(owner)
-            .add_option(opt(T::String, "code", "code", true)),
+                sub("move", "Song verschieben (DJ)")
+                    .add_sub_option(opt(T::Integer, "from", "von Position", true).min_int_value(1))
+                    .add_sub_option(opt(T::Integer, "to", "nach Position", true).min_int_value(1)),
+            )
+            .add_option(sub("shuffle", "Deine Songs mischen"))
+            .add_option(sub("clear", "Warteschlange leeren (DJ)"))
+            .add_option(sub("skipto", "Zu einer Position springen (DJ)").add_sub_option(opt(T::Integer, "position", "Position", true).min_int_value(1)))
+            .add_option(sub("removeuser", "Alle Songs eines Nutzers entfernen (DJ)").add_sub_option(opt(T::User, "user", "Nutzer", true))),
+        CreateCommand::new("player")
+            .description("Player steuern")
+            .add_option(sub("panel", "Player-Panel in diesem Kanal anzeigen"))
+            .add_option(sub("pause", "Pausieren (DJ)"))
+            .add_option(sub("resume", "Fortsetzen (DJ)"))
+            .add_option(sub("stop", "Stoppen und Warteschlange leeren (DJ)"))
+            .add_option(sub("forceskip", "Sofort überspringen (DJ)"))
+            .add_option(sub("seek", "Spulen (DJ oder eigener Song)").add_sub_option(opt(T::String, "time", "[+|-] HH:MM:SS, MM:SS, SS oder 1h2m3s", true)))
+            .add_option(sub("volume", "Lautstärke anzeigen/setzen (DJ)").add_sub_option(opt(T::Integer, "level", "0–150", false).min_int_value(0).max_int_value(150)))
+            .add_option(sub("repeat", "Wiederholen (DJ)").add_sub_option(repeat()))
+            .add_option(sub("autoplay", "Ähnliche Songs automatisch spielen (DJ)").add_sub_option(opt(T::Boolean, "enabled", "an/aus (leer = umschalten)", false))),
         CreateCommand::new("playlist")
-            .description("playlist management (owner)")
-            .default_member_permissions(owner)
+            .description("Deine persönlichen Playlists (und Server-Playlists abspielen)")
+            .add_option(sub("play", "Playlist abspielen").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
+            .add_option(sub("list", "Deine Playlists und die Server-Playlists"))
+            .add_option(sub("show", "Inhalt einer deiner Playlists").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
+            .add_option(sub("create", "Neue Playlist anlegen").add_sub_option(opt(T::String, "name", "Name", true)))
+            .add_option(sub("delete", "Playlist löschen").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
             .add_option(
-                CreateCommandOption::new(T::SubCommand, "make", "makes a new playlist")
-                    .add_sub_option(opt(T::String, "name", "name", true)),
+                sub("add", "Song hinzufügen (leer = aktueller Song)")
+                    .add_sub_option(opt(T::String, "name", "Playlist", true).set_autocomplete(true))
+                    .add_sub_option(opt(T::String, "query", "Songtitel oder Link (leer = aktueller Song)", false)),
             )
             .add_option(
-                CreateCommandOption::new(T::SubCommand, "delete", "deletes an existing playlist")
-                    .add_sub_option(opt(T::String, "name", "name", true).set_autocomplete(true)),
+                sub("remove", "Song aus Playlist entfernen")
+                    .add_sub_option(opt(T::String, "name", "Playlist", true).set_autocomplete(true))
+                    .add_sub_option(opt(T::Integer, "position", "Position", true).min_int_value(1)),
             )
+            .add_option(sub("savequeue", "Aktuellen Song + Warteschlange als Playlist speichern").add_sub_option(opt(T::String, "name", "Name", true))),
+        CreateCommand::new("history").description("Zuletzt gespielt – Songs nochmal spielen"),
+        CreateCommand::new("lyrics")
+            .description("Songtext anzeigen")
+            .add_option(opt(T::String, "song", "Songname (leer = aktueller Song)", false)),
+        CreateCommand::new("settings").description("Server-Einstellungen anzeigen/ändern (Ändern: Server verwalten)"),
+        CreateCommand::new("help").description("Alle Befehle"),
+        CreateCommand::new("owner")
+            .description("Bot-Verwaltung (nur Bot-Owner)")
+            .default_member_permissions(Permissions::ADMINISTRATOR)
+            .add_option(sub("autoplaylist", "Standard-Playlist des Servers").add_sub_option(opt(T::String, "name", "Server-Playlist – leer = keine", false).set_autocomplete(true)))
+            .add_option(sub("debug", "Debug-Infos"))
+            .add_option(sub("eval", "rhai-Code ausführen (muss in config aktiviert sein)").add_sub_option(opt(T::String, "code", "Code", true)))
+            .add_option(sub("setavatar", "Avatar setzen").add_sub_option(opt(T::String, "url", "Bild-URL", false)).add_sub_option(opt(T::Attachment, "image", "Bild", false)))
             .add_option(
-                CreateCommandOption::new(T::SubCommand, "append", "appends songs to an existing playlist")
-                    .add_sub_option(opt(T::String, "name", "name", true).set_autocomplete(true))
-                    .add_sub_option(opt(T::String, "items", "URLs or titles, separated by |", true)),
+                sub("setgame", "Aktivität setzen")
+                    .add_sub_option(
+                        opt(T::String, "action", "Art", false)
+                            .add_string_choice("playing", "playing")
+                            .add_string_choice("listening", "listening")
+                            .add_string_choice("watching", "watching")
+                            .add_string_choice("streaming", "streaming")
+                            .add_string_choice("competing", "competing"),
+                    )
+                    .add_sub_option(opt(T::String, "title", "Titel (leer = keine)", false))
+                    .add_sub_option(opt(T::String, "url", "Twitch-Name/URL bei streaming", false)),
             )
+            .add_option(sub("setname", "Namen setzen").add_sub_option(opt(T::String, "name", "Name", true)))
             .add_option(
-                CreateCommandOption::new(T::SubCommand, "setdefault", "sets the default playlist for the server")
-                    .add_sub_option(opt(T::String, "name", "name – leave empty for NONE", false).set_autocomplete(true)),
+                sub("setstatus", "Status setzen").add_sub_option(
+                    opt(T::String, "status", "Status", true)
+                        .add_string_choice("online", "ONLINE")
+                        .add_string_choice("idle", "IDLE")
+                        .add_string_choice("dnd", "DND")
+                        .add_string_choice("invisible", "INVISIBLE"),
+                ),
             )
-            .add_option(CreateCommandOption::new(T::SubCommand, "all", "lists all available playlists")),
-        CreateCommand::new("setavatar")
-            .description("sets the avatar of the bot (owner)")
-            .default_member_permissions(owner)
-            .add_option(opt(T::String, "url", "image URL", false))
-            .add_option(opt(T::Attachment, "image", "image file", false)),
-        CreateCommand::new("setgame")
-            .description("sets the game the bot is playing (owner)")
-            .default_member_permissions(owner)
+            .add_option(sub("shutdown", "Bot beenden"))
             .add_option(
-                opt(T::String, "action", "activity type", false)
-                    .add_string_choice("playing", "playing")
-                    .add_string_choice("listening", "listening")
-                    .add_string_choice("watching", "watching")
-                    .add_string_choice("streaming", "streaming")
-                    .add_string_choice("competing", "competing"),
-            )
-            .add_option(opt(T::String, "title", "title (empty = no game)", false))
-            .add_option(opt(T::String, "url", "twitch username/URL for streaming", false)),
-        CreateCommand::new("setname")
-            .description("sets the name of the bot (owner)")
-            .default_member_permissions(owner)
-            .add_option(opt(T::String, "name", "new name", true)),
-        CreateCommand::new("setstatus")
-            .description("sets the status the bot displays (owner)")
-            .default_member_permissions(owner)
-            .add_option(
-                opt(T::String, "status", "status", true)
-                    .add_string_choice("online", "ONLINE")
-                    .add_string_choice("idle", "IDLE")
-                    .add_string_choice("dnd", "DND")
-                    .add_string_choice("invisible", "INVISIBLE"),
+                CreateCommandOption::new(T::SubCommandGroup, "serverplaylist", "Server-Playlists (Textdateien)")
+                    .add_sub_option(sub("make", "Anlegen").add_sub_option(opt(T::String, "name", "Name", true)))
+                    .add_sub_option(sub("delete", "Löschen").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
+                    .add_sub_option(
+                        sub("append", "Einträge anhängen")
+                            .add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true))
+                            .add_sub_option(opt(T::String, "items", "Links oder Titel, getrennt mit |", true)),
+                    )
+                    .add_sub_option(sub("all", "Alle auflisten")),
             ),
-        CreateCommand::new("shutdown").description("safely shuts down (owner)").default_member_permissions(owner),
+        // Rechtsklick → Apps
+        CreateCommand::new(context::PLAY_NAME).kind(CommandType::Message),
+        CreateCommand::new(context::QUEUE_NAME).kind(CommandType::Message),
     ]
 }
 
-/// Help-Text (wie der Help-Befehl von JDA-Utilities, gruppiert nach Kategorie).
-pub fn help_text(cfg: &Config) -> String {
-    let cats: [(&str, &[(&str, &str)]); 5] = [
-        ("", &[("settings", "shows the bots settings")]),
-        (
-            "Music",
-            &[
-                ("play <title|URL|file|playlist>", "plays the provided song"),
-                ("playlists", "shows the available playlists"),
-                ("nowplaying", "shows the song that is currently playing"),
-                ("queue [page]", "shows the current queue"),
-                ("remove <position|ALL>", "removes a song from the queue"),
-                ("search <query>", "searches Youtube for a provided query"),
-                ("scsearch <query>", "searches Soundcloud for a provided query"),
-                ("seek <time>", "seeks the current song"),
-                ("shuffle", "shuffles songs you have added"),
-                ("skip", "votes to skip the current song"),
-                ("lyrics [song]", "shows the lyrics of a song"),
-            ],
-        ),
-        (
-            "Admin",
-            &[
-                ("queuetype [linear|fair]", "changes the queue type"),
-                ("setdj [role]", "sets the DJ role for certain music commands"),
-                ("setskip <0-100>", "sets a server-specific skip percentage"),
-                ("settc [channel]", "sets the text channel for music commands"),
-                ("setvc [channel]", "sets the voice channel for playing music"),
-            ],
-        ),
-        (
-            "DJ",
-            &[
-                ("forceremove <user>", "removes all entries by a user from the queue"),
-                ("forceskip", "skips the current song"),
-                ("movetrack <from> <to>", "move a track in the current queue to a different position"),
-                ("pause / resume", "pauses / resumes the current song"),
-                ("playnext <title|URL>", "plays a single song next"),
-                ("repeat [off|all|single]", "re-adds music to the queue when finished"),
-                ("skipto <position>", "skips to the specified song"),
-                ("stop", "stops the current song and clears the queue"),
-                ("volume [0-150]", "sets or shows volume"),
-            ],
-        ),
-        (
-            "Owner",
-            &[
-                ("autoplaylist [name]", "sets the default playlist for the server"),
-                ("debug", "shows debug info"),
-                ("eval <code>", "evaluates code"),
-                ("playlist <make|delete|append|setdefault|all>", "playlist management"),
-                ("setavatar <url|image>", "sets the avatar of the bot"),
-                ("setgame [action] [title]", "sets the game the bot is playing"),
-                ("setname <name>", "sets the name of the bot"),
-                ("setstatus <status>", "sets the status the bot displays"),
-                ("shutdown", "safely shuts down"),
-            ],
-        ),
+pub fn help_text() -> String {
+    let lines: &[(&str, &str)] = &[
+        ("**Musik**", ""),
+        ("/play query:<Titel|Link> [file] [playlist] [next]", "abspielen (next = als Nächstes, DJ)"),
+        ("/search query:<…> [source]", "suchen und per Menü auswählen (Mehrfachauswahl)"),
+        ("/skip", "Skip-Abstimmung (eigene Songs sofort)"),
+        ("/queue show|remove|move|shuffle|clear|skipto|removeuser", "Warteschlange"),
+        ("/history", "zuletzt gespielt, nochmal spielen"),
+        ("/lyrics [song]", "Songtext"),
+        ("**Player**", ""),
+        ("/player panel", "Player-Panel mit allen Buttons in diesem Kanal"),
+        ("/player pause|resume|stop|forceskip|seek|volume|repeat|autoplay", "Steuerung (DJ)"),
+        ("**Playlists**", ""),
+        ("/playlist play|list|show|create|delete|add|remove|savequeue", "deine Playlists"),
+        ("**Verwaltung**", ""),
+        ("/settings", "Server-Einstellungen mit Auswahlmenüs"),
+        ("/owner …", "Bot-Owner: Avatar, Name, Status, Server-Playlists, Debug, Shutdown"),
+        ("**Rechtsklick auf eine Nachricht → Apps**", ""),
+        ("▶ Abspielen / ➕ In die Queue", "Links aus der Nachricht abspielen"),
     ];
-    let mut s = String::from("**Commands:**\n");
-    for (cat, cmds) in cats {
-        if !cat.is_empty() {
-            s.push_str(&format!("\n  __{cat}__:\n"));
+    let mut s = String::new();
+    for (a, b) in lines {
+        if b.is_empty() {
+            s.push_str(&format!("\n{a}\n"));
+        } else {
+            s.push_str(&format!("`{a}` – {b}\n"));
         }
-        for (c, h) in cmds {
-            s.push_str(&format!("\n`/{c}` - {h}"));
-        }
-        s.push('\n');
     }
-    let _ = cfg;
-    s.push_str("\nWeb-Dashboard: im lokalen Netzwerk erreichbar (siehe Server-Log).");
+    s.push_str("\nAm einfachsten: `/play` und dann alles über das Player-Panel steuern. 🎶");
     s
 }
 
-/// Leitet einen Slash-Command an den passenden Handler weiter.
+/// Leitet einen Slash-Command (oder Kontextmenü-Befehl) an den passenden Handler weiter.
 pub async fn dispatch(bot: Arc<Bot>, sctx: Context, cmd: CommandInteraction) {
     let name = cmd.data.name.clone();
-    tracing::info!("/{name} von {} in Guild {:?}", cmd.user.name, cmd.guild_id);
     if cmd.guild_id.is_none() {
         let _ = cmd
             .create_response(
                 &sctx.http,
-                CreateInteractionResponse::Message(
-                    CreateInteractionResponseMessage::new().content("Commands only work in servers.").ephemeral(true),
-                ),
+                CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content("Commands only work in servers.").ephemeral(true)),
             )
             .await;
         return;
     }
     let ctx = Ctx::new(bot, sctx, cmd);
-    match name.as_str() {
-        "help" => {
-            let cfg = ctx.cfg();
-            ctx.send(Reply::text(help_text(&cfg)).ephemeral()).await;
+    let sub = ctx.sub();
+    tracing::info!("/{name} {sub} von {} in Guild {}", ctx.cmd.user.name, ctx.gid);
+    match (name.as_str(), sub.as_str()) {
+        ("help", _) => {
+            ctx.send(Reply::text(help_text())).await;
         }
-        "settings" => admin::settings(&ctx).await,
-        "play" => music::play(&ctx).await,
-        "playlists" => music::playlists(&ctx).await,
-        "nowplaying" => music::nowplaying(&ctx).await,
-        "queue" => music::queue(&ctx).await,
-        "remove" => music::remove(&ctx).await,
-        "search" => music::search(&ctx, "ytsearch").await,
-        "scsearch" => music::search(&ctx, "scsearch").await,
-        "seek" => music::seek(&ctx).await,
-        "shuffle" => music::shuffle(&ctx).await,
-        "skip" => music::skip(&ctx).await,
-        "lyrics" => music::lyrics(&ctx).await,
-        "queuetype" | "setdj" | "setskip" | "settc" | "setvc" => {
-            if !ctx.is_admin() {
-                ctx.error("You need the **Manage Server** permission to use this command!").await;
-                return;
-            }
-            match name.as_str() {
-                "queuetype" => admin::queuetype(&ctx).await,
-                "setdj" => admin::setdj(&ctx).await,
-                "setskip" => admin::setskip(&ctx).await,
-                "settc" => admin::settc(&ctx).await,
-                _ => admin::setvc(&ctx).await,
-            }
-        }
-        "forceremove" => dj::forceremove(&ctx).await,
-        "forceskip" => dj::forceskip(&ctx).await,
-        "movetrack" => dj::movetrack(&ctx).await,
-        "pause" => dj::pause(&ctx).await,
-        "resume" => dj::resume(&ctx).await,
-        "playnext" => dj::playnext(&ctx).await,
-        "repeat" => dj::repeat(&ctx).await,
-        "skipto" => dj::skipto(&ctx).await,
-        "stop" => dj::stop(&ctx).await,
-        "volume" => dj::volume(&ctx).await,
-        "autoplaylist" | "debug" | "eval" | "playlist" | "setavatar" | "setgame" | "setname" | "setstatus" | "shutdown" => {
+        ("play", _) => music::play(&ctx).await,
+        ("search", _) => music::search(&ctx).await,
+        ("skip", _) => music::skip(&ctx).await,
+        ("history", _) => music::history(&ctx).await,
+        ("lyrics", _) => music::lyrics(&ctx).await,
+        ("queue", "show") => music::queue(&ctx).await,
+        ("queue", "remove") => music::remove(&ctx).await,
+        ("queue", "shuffle") => music::shuffle(&ctx).await,
+        ("queue", "move") => dj::movetrack(&ctx).await,
+        ("queue", "clear") => dj::clear(&ctx).await,
+        ("queue", "skipto") => dj::skipto(&ctx).await,
+        ("queue", "removeuser") => dj::forceremove(&ctx).await,
+        ("player", "panel") => player::panel(&ctx).await,
+        ("player", "pause") => dj::pause(&ctx).await,
+        ("player", "resume") => dj::resume(&ctx).await,
+        ("player", "stop") => dj::stop(&ctx).await,
+        ("player", "forceskip") => dj::forceskip(&ctx).await,
+        ("player", "seek") => music::seek(&ctx).await,
+        ("player", "volume") => dj::volume(&ctx).await,
+        ("player", "repeat") => dj::repeat(&ctx).await,
+        ("player", "autoplay") => dj::autoplay(&ctx).await,
+        ("playlist", _) => playlist::handle(&ctx, &sub).await,
+        ("settings", _) => admin::settings(&ctx).await,
+        ("owner", _) => {
             if !ctx.is_owner() {
                 ctx.error("Only the bot owner can use this command!").await;
                 return;
             }
-            match name.as_str() {
-                "autoplaylist" => owner::autoplaylist(&ctx).await,
-                "debug" => owner::debug(&ctx).await,
-                "eval" => owner::eval(&ctx).await,
-                "playlist" => owner::playlist(&ctx).await,
-                "setavatar" => owner::setavatar(&ctx).await,
-                "setgame" => owner::setgame(&ctx).await,
-                "setname" => owner::setname(&ctx).await,
-                "setstatus" => owner::setstatus(&ctx).await,
-                _ => owner::shutdown(&ctx).await,
-            }
+            owner::handle(&ctx, &sub).await
         }
+        (n, _) if n == context::PLAY_NAME => context::handle(&ctx, true).await,
+        (n, _) if n == context::QUEUE_NAME => context::handle(&ctx, false).await,
         _ => {
             ctx.error("Unknown command").await;
         }
     }
 }
+
+pub const TEXT_CHANNELS: &[ChannelType] = &[ChannelType::Text, ChannelType::News];
+pub const VOICE_CHANNELS: &[ChannelType] = &[ChannelType::Voice, ChannelType::Stage];
