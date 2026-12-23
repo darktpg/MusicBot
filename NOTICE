@@ -1,0 +1,6 @@
+MusicBot
+Copyright 2026 darktpg
+
+This product is a Rust rewrite of JMusicBot (https://github.com/jagrosh/MusicBot),
+Copyright 2017 John Grosh (jagrosh), licensed under the Apache License 2.0.
+Parts of its logic (e.g. FairQueue, TimeUtil) were ported from the original source.

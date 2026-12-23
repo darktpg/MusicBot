@@ -1,21 +1,12 @@
-# React + TypeScript + Vite + shadcn/ui
+# MusicBot – Web-Dashboard
 
-This is a template for a new Vite project with React, TypeScript, and shadcn/ui.
-
-## Adding components
-
-To add components to your app, run the following command:
+Vite + React + TypeScript + Tailwind + [shadcn/ui](https://ui.shadcn.com) (Base UI).
 
 ```bash
-npx shadcn@latest add button
+npm install
+npm run dev     # http://localhost:5173, leitet /api an 127.0.0.1:8099 weiter (Bot mit [web] port = 8099 starten)
+npm run build   # schreibt ../static/index.html (eine Datei, wird in die Rust-Binary eingebettet)
 ```
 
-This will place the ui components in the `src/components` directory.
-
-## Using components
-
-To use the components in your app, import them as follows:
-
-```tsx
-import { Button } from "@/components/ui/button"
-```
+`static/index.html` ist eingecheckt, damit der Bot ohne Node gebaut werden kann – nach Änderungen am
+Dashboard also `npm run build` ausführen und die Datei mit committen.

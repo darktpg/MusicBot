@@ -27,7 +27,7 @@ rm -rf dist && mkdir -p "$STAGE/source" "$STAGE/Playlists" releases
 cp target/x86_64-unknown-linux-gnu/release/musicbot  "$STAGE/musicbot-x86_64"
 cp target/aarch64-unknown-linux-gnu/release/musicbot "$STAGE/musicbot-aarch64"
 cp packaging/install.sh packaging/uninstall.sh "$STAGE/"
-cp packaging/README.md CHANGELOG.md "$STAGE/"
+cp packaging/README.md CHANGELOG.md LICENSE NOTICE "$STAGE/"
 chmod +x "$STAGE"/install.sh "$STAGE"/uninstall.sh "$STAGE"/musicbot-*
 # Quellcode für den Fallback-Build auf dem Server
 cp -R src static Cargo.toml Cargo.lock "$STAGE/source/"

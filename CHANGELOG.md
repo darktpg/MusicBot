@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.1 – 2026-12-23
+Repo öffentlich vorbereitet.
+- Neues README (Features, Installation, Discord-Setup, Konfiguration, Bauen aus dem Quellcode).
+- Lizenz: Apache-2.0 (`LICENSE`, `NOTICE` mit Danksagung an JMusicBot von jagrosh), liegen jetzt auch in der Release-ZIP.
+- Dashboard-README statt Vite-Vorlage.
+
 ## v2.1.0 – 2026-12-23
 Schneller, stabiler Klang, neues Dashboard mit Statistik.
 
