@@ -73,14 +73,15 @@ pub async fn play(ctx: &Ctx) {
     }
     // Zuerst bestätigen: der Voice-Join (inkl. DAVE) kann länger als Discords 3-s-Frist dauern
     ctx.defer().await;
-    if !ctx.music_check(false, true).await {
-        return;
-    }
-    if let Some(name) = ctx.str("playlist") {
-        return super::playlist::play_named(ctx, &name).await;
-    }
     let query = ctx.str("query");
     let file = ctx.attachment("file");
+    let playlist = ctx.str("playlist");
+    if (playlist.is_some() || (query.is_none() && file.is_none())) && !ctx.music_check(false, true).await {
+        return;
+    }
+    if let Some(name) = playlist {
+        return super::playlist::play_named(ctx, &name).await;
+    }
     if query.is_none() && file.is_none() {
         // Ohne Argumente: pausierten Player fortsetzen oder Hilfe zeigen
         let paused = ctx.bot.player(ctx.gid).lock().paused;
@@ -110,11 +111,24 @@ pub async fn play(ctx: &Ctx) {
         (None, Some(f)) => f.url.clone(),
         _ => unreachable!(),
     };
-    ctx.defer().await;
     let cfg = ctx.cfg();
     ctx.edit(Reply::text(format!("{} Loading... `[{}]`", cfg.loading, input))).await;
-    let msg = load_and_queue(&ctx.bot, ctx.gid, ctx.requester(), &input, next, Some(ctx)).await;
+    // Voice-Join und Suche/Extraktion gleichzeitig (spart 1–2 s)
+    let (ok, loaded) = tokio::join!(ctx.music_check(false, true), resolve_input(&ctx.bot, &input));
+    if !ok {
+        return;
+    }
+    let msg = queue_loaded(&ctx.bot, ctx.gid, ctx.requester(), &input, loaded, next, Some(ctx)).await;
     ctx.edit(Reply::text(msg)).await;
+}
+
+/// Eingabe auflösen (Suche/URL/Datei). Kein Treffer bei einer URL → wie im Original YouTube-Suche.
+pub async fn resolve_input(bot: &Arc<Bot>, input: &str) -> Result<LoadResult, String> {
+    let mut result = bot.ytdl.load(input).await;
+    if matches!(result, Ok(LoadResult::NoMatches)) && looks_like_url(input) {
+        result = bot.ytdl.search_first("ytsearch", input).await;
+    }
+    result
 }
 
 /// Gemeinsame Lade-Logik für /play, /play next, Kontextmenü und Dashboard. Gibt die Antwort zurück.
@@ -127,12 +141,21 @@ pub async fn load_and_queue(
     playnext: bool,
     ctx: Option<&Ctx>,
 ) -> String {
+    let result = resolve_input(bot, input).await;
+    queue_loaded(bot, gid, requester, input, result, playnext, ctx).await
+}
+
+/// Geladenes Ergebnis einreihen und Antworttext bauen.
+pub async fn queue_loaded(
+    bot: &Arc<Bot>,
+    gid: u64,
+    requester: crate::queue::Requester,
+    input: &str,
+    result: Result<LoadResult, String>,
+    playnext: bool,
+    ctx: Option<&Ctx>,
+) -> String {
     let cfg = bot.cfg();
-    let mut result = bot.ytdl.load(input).await;
-    // Kein Treffer bei einer URL → wie im Original auf YouTube-Suche zurückfallen
-    if matches!(result, Ok(LoadResult::NoMatches)) && looks_like_url(input) {
-        result = bot.ytdl.search_first("ytsearch", input).await;
-    }
     let mk = |info: TrackInfo, start: bool| {
         let start_ms = if start && info.duration_ms.is_some() { start_time_from_url(input) } else { 0 };
         QueuedTrack { info, requester: requester.clone(), start_ms }

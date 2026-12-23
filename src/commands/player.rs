@@ -57,7 +57,7 @@ pub async fn panel_button(bot: &Arc<Bot>, sctx: &Context, ci: ComponentInteracti
         let user_ch = sctx.cache.guild(GuildId::new(gid)).and_then(|g| g.voice_states.get(&ci.user.id).and_then(|v| v.channel_id));
         bot_ch.is_some() && bot_ch == user_ch
     };
-    let need_dj = matches!(id.as_str(), "p_prev" | "p_pause" | "p_stop" | "p_shuffle" | "p_repeat" | "p_voldown" | "p_volup" | "p_autoplay");
+    let need_dj = matches!(id.as_str(), "p_prev" | "p_pause" | "p_stop" | "p_shuffle" | "p_repeat" | "p_voldown" | "p_volup" | "p_autoplay" | "p_apnext");
     let need_listen = need_dj || id == "p_skip";
     let http = &sctx.http;
 
@@ -65,7 +65,7 @@ pub async fn panel_button(bot: &Arc<Bot>, sctx: &Context, ci: ComponentInteracti
         let _ = ci.create_response(http, eph(format!("{} Only DJs can use this button!", cfg.error))).await;
         return;
     }
-    if need_listen && !in_channel && !(id == "p_prev" && !bot.in_voice(gid)) && !(id == "p_autoplay") {
+    if need_listen && !in_channel && !(id == "p_prev" && !bot.in_voice(gid)) && !(id == "p_autoplay" || id == "p_apnext") {
         let where_ = bot.bot_voice_channel(gid).map(|c| format!("<#{c}>")).unwrap_or_else(|| "the bot's voice channel".into());
         let _ = ci.create_response(http, eph(format!("{} You must be listening in {where_} to use that!", cfg.error))).await;
         return;
@@ -138,14 +138,14 @@ pub async fn panel_button(bot: &Arc<Bot>, sctx: &Context, ci: ComponentInteracti
             update_panel_response(bot, gid).await
         }
         "p_autoplay" => {
-            let on = bot.settings.update(gid, |s| s.autoplay = !s.autoplay).autoplay;
-            // Autoplay eingeschaltet, während nichts läuft → sofort loslegen
-            if on && bot.in_voice(gid) && bot.player(gid).lock().current.is_none() {
-                let b = bot.clone();
-                tokio::spawn(async move {
-                    b.autoplay_next(gid).await;
-                });
-            }
+            bot.settings.update(gid, |s| s.autoplay = !s.autoplay);
+            // Eingeschaltet: Vorschlag berechnen bzw. sofort loslegen, wenn nichts läuft
+            bot.on_autoplay_toggled(gid);
+            update_panel_response(bot, gid).await
+        }
+        "p_apnext" => {
+            // Pool ist meist schon geladen → sofort; sonst ~1 s (innerhalb der 3-s-Frist)
+            bot.refresh_autoplay(gid, true).await;
             update_panel_response(bot, gid).await
         }
         "p_queue" => {

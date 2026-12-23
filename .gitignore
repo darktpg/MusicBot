@@ -12,3 +12,6 @@ cookies.txt
 serversettings.json
 token.env
 userplaylists.json
+stats.json
+stats.json.tmp
+cache/

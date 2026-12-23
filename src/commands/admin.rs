@@ -149,6 +149,7 @@ pub async fn settings(ctx: &Ctx) {
             }
             "s_autoplay" => {
                 ctx.bot.settings.update(gid, |s| s.autoplay = !s.autoplay);
+                ctx.bot.on_autoplay_toggled(gid);
             }
             "s_skip" => {
                 let global = ctx.cfg().skipratio;

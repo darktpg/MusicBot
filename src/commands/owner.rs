@@ -248,5 +248,6 @@ async fn shutdown(ctx: &Ctx) {
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     tracing::info!("Shutdown über /shutdown");
+    ctx.bot.stats.save();
     std::process::exit(0);
 }

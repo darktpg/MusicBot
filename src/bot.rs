@@ -14,13 +14,14 @@ use serenity::all::{
     ActivityData, ChannelId, Colour, Context, CreateMessage, GuildId, MessageId, OnlineStatus, UserId,
 };
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
+use songbird::input::Input;
 use songbird::tracks::TrackHandle;
 use songbird::Songbird;
 
 use crate::config::Config;
 use crate::logbuf::LogBuffer;
 use crate::playlists;
-use crate::queue::{Queue, QueuedTrack, RepeatMode, Requester, Source};
+use crate::queue::{Queue, QueuedTrack, RepeatMode, Requester, Source, TrackInfo};
 use crate::settings::SettingsManager;
 use crate::util::{escape_md, filter};
 use crate::ytdl::{ErrLog, Ytdl};
@@ -39,6 +40,16 @@ pub struct Current {
     /// 0 = gecachtes Info-JSON, 1 = yt-dlp extrahiert frisch
     pub attempt: u8,
     pub errlog: Option<ErrLog>,
+    /// Schon in der Statistik gezählt (Seek/Retry zählen nicht erneut)
+    pub counted: bool,
+}
+
+/// Vorgestarteter Stream für den nächsten Track (startet ~12 s vor Ende → lückenloser Übergang).
+pub struct Preload {
+    pub url: String,
+    pub input: Input,
+    pub errlog: ErrLog,
+    pub at: Instant,
 }
 
 pub struct GuildPlayer {
@@ -53,6 +64,13 @@ pub struct GuildPlayer {
     pub last_channel: Option<ChannelId>,
     /// Zuletzt gespielt (neueste zuerst, max. 50)
     pub history: VecDeque<QueuedTrack>,
+    pub preload: Option<Preload>,
+    /// Autoplay: nächster Vorschlag (wird angezeigt und vorab geladen)
+    pub autoplay_next: Option<QueuedTrack>,
+    /// Weitere Kandidaten aus demselben Mix (für "anderer Vorschlag")
+    pub autoplay_pool: Vec<TrackInfo>,
+    /// Video-ID, zu der Vorschlag/Pool berechnet wurden
+    pub autoplay_seed: Option<String>,
 }
 
 pub const HISTORY_MAX: usize = 50;
@@ -83,6 +101,9 @@ pub struct Bot {
     pub alone_since: DashMap<u64, Instant>,
     pub logs: LogBuffer,
     pub started: Instant,
+    pub stats: crate::stats::Stats,
+    /// Autoplay-Berechnung läuft gerade (pro Server)
+    pub autoplay_busy: DashMap<u64, ()>,
 }
 
 /// Ergebnis von add_track: `None` = spielt sofort, `Some(i)` = Position (1-basiert) in der Queue.
@@ -120,6 +141,10 @@ impl Bot {
                     generation: 0,
                     last_channel: None,
                     history: VecDeque::new(),
+                    preload: None,
+                    autoplay_next: None,
+                    autoplay_pool: Vec::new(),
+                    autoplay_seed: None,
                 }))
             })
             .clone()
@@ -175,11 +200,24 @@ impl Bot {
             drop(pl);
             self.spawn_start(gid, gen);
             None
-        } else if front {
-            pl.queue.add_at(0, track);
-            Some(1)
         } else {
-            Some(pl.queue.add(track) + 1)
+            let pos = if front {
+                pl.queue.add_at(0, track);
+                1
+            } else {
+                pl.queue.add(track) + 1
+            };
+            // Neuer "nächster" Track → Info-JSON sofort vorab holen
+            if pos == 1 {
+                if let Some(info) = pl.queue.list.first().map(|t| t.info.clone()) {
+                    drop(pl);
+                    let bot = self.clone();
+                    tokio::spawn(async move {
+                        let _ = bot.ytdl.prefetch(&info).await;
+                    });
+                }
+            }
+            Some(pos)
         }
     }
 
@@ -188,35 +226,36 @@ impl Bot {
         tokio::spawn(async move { bot.start_current(gid, gen).await });
     }
 
-    /// Startet den aktuellen Track: yt-dlp (Info-JSON) → ffmpeg → songbird.
+    /// Startet den aktuellen Track: vorgestarteter Stream oder yt-dlp (Info-JSON) → ffmpeg → Puffer → songbird.
     async fn start_current(self: Arc<Self>, gid: u64, gen: u64) {
         let p = self.player(gid);
-        let (track, offset, attempt, volume, paused) = {
-            let pl = p.lock();
+        let t0 = Instant::now();
+        let (track, offset, attempt, volume, paused, preload) = {
+            let mut pl = p.lock();
             let Some(cur) = pl.current.as_ref().filter(|c| c.gen == gen) else { return };
-            (cur.track.clone(), cur.offset_ms, cur.attempt, pl.volume, pl.paused)
+            let (track, offset, attempt) = (cur.track.clone(), cur.offset_ms, cur.attempt);
+            // Vorgestarteter Stream passt? (gleicher Song, von vorn, nicht zu alt)
+            let pre = pl.preload.take().filter(|pr| {
+                pr.url == track.info.url && offset == 0 && attempt == 0 && pr.at.elapsed() < Duration::from_secs(150)
+            });
+            (track, offset, attempt, pl.volume, pl.paused, pre)
         };
         let Some(call) = self.songbird.get(GuildId::new(gid)) else {
             tracing::warn!("Guild {gid}: nicht verbunden, Wiedergabe abgebrochen");
             self.stop_and_clear(gid);
             return;
         };
-        if attempt == 0 {
-            // Info-JSON sicherstellen (meist schon vom Laden/Prefetch im Cache)
-            if let Err(e) = self.ytdl.prefetch(&track.info).await {
-                tracing::warn!("Guild {gid}: '{}' konnte nicht geladen werden: {e}", track.info.title);
-                self.handle_failure(gid, gen, Some(e)).await;
-                return;
-            }
-        }
-        let input = self.ytdl.make_input(&track.info, offset, attempt >= 1).map_err(|e| e.to_string());
-        let (input, errlog) = match input {
-            Ok(i) => i,
-            Err(e) => {
-                tracing::warn!("Guild {gid}: '{}' konnte nicht geladen werden: {e}", track.info.title);
-                self.handle_failure(gid, gen, Some(e)).await;
-                return;
-            }
+        let from_preload = preload.is_some();
+        let (input, errlog) = match preload {
+            Some(pr) => (pr.input, pr.errlog),
+            None => match self.ytdl.open(&track.info, offset, attempt >= 1).await {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("Guild {gid}: '{}' konnte nicht geladen werden: {e}", track.info.title);
+                    self.handle_failure(gid, gen, Some(e)).await;
+                    return;
+                }
+            },
         };
         // Generation erneut prüfen: während des Auflösens kann geskippt/gestoppt worden sein
         if p.lock().current.as_ref().map(|c| c.gen) != Some(gen) {
@@ -230,27 +269,37 @@ impl Bot {
         let h = EndHandler { bot: self.clone(), gid, gen };
         let _ = handle.add_event(Event::Track(TrackEvent::End), h.clone());
         let _ = handle.add_event(Event::Track(TrackEvent::Error), h);
-        let ok = {
+        let (ok, count) = {
             let mut pl = p.lock();
             match pl.current.as_mut().filter(|c| c.gen == gen) {
                 Some(cur) => {
                     cur.handle = Some(handle.clone());
                     cur.started_at = Instant::now();
                     cur.errlog = Some(errlog);
+                    let count = !cur.counted;
+                    cur.counted = true;
                     if offset == 0 || attempt > 0 {
                         pl.votes.clear();
                     }
-                    true
+                    (true, count)
                 }
-                None => false,
+                None => (false, false),
             }
         };
         if !ok {
             let _ = handle.stop();
             return;
         }
-        tracing::info!("Guild {gid}: spielt '{}'", track.info.title);
-        self.on_track_start(gid);
+        if count {
+            self.stats.track_started(gid, &track);
+        }
+        tracing::info!(
+            "Guild {gid}: spielt '{}' (Start nach {:?}{})",
+            track.info.title,
+            t0.elapsed(),
+            if from_preload { ", vorgeladen" } else { "" }
+        );
+        self.on_track_start(gid, gen);
     }
 
     /// Wird von songbird bei Track-Ende/Fehler aufgerufen.
@@ -363,6 +412,10 @@ impl Bot {
                     return;
                 }
                 if self.settings.get(gid).autoplay {
+                    // Vorab berechneter (und meist schon vorgeladener) Vorschlag → sofort weiter
+                    if self.start_autoplay_candidate(gid) {
+                        return;
+                    }
                     let bot = self.clone();
                     tokio::spawn(async move {
                         if !bot.autoplay_next(gid).await {
@@ -377,6 +430,7 @@ impl Bot {
     }
 
     async fn on_queue_empty(self: &Arc<Self>, gid: u64) {
+        self.player(gid).lock().preload = None;
         self.update_presence();
         self.refresh_panel(gid).await;
         if let Some(call) = self.songbird.get(GuildId::new(gid)) {
@@ -459,17 +513,107 @@ impl Bot {
         }
     }
 
-    fn on_track_start(self: &Arc<Self>, gid: u64) {
+    fn on_track_start(self: &Arc<Self>, gid: u64, gen: u64) {
         self.update_presence();
         let bot = self.clone();
         tokio::spawn(async move { bot.ensure_panel(gid, None, false).await });
         // Nächsten Track vorab auflösen → schneller Übergang
-        let next = self.player(gid).lock().queue.list.first().map(|t| t.info.clone());
-        if let Some(info) = next {
+        if let Some(next) = self.next_preview(gid) {
             let bot = self.clone();
             tokio::spawn(async move {
-                let _ = bot.ytdl.prefetch(&info).await;
+                let _ = bot.ytdl.prefetch(&next.info).await;
             });
+        }
+        // Autoplay: Vorschlag schon jetzt berechnen, damit er angezeigt und vorgeladen werden kann
+        if self.settings.get(gid).autoplay && self.player(gid).lock().queue.is_empty() {
+            let bot = self.clone();
+            tokio::spawn(async move { bot.refresh_autoplay(gid, false).await });
+        }
+        let bot = self.clone();
+        tokio::spawn(async move { bot.preload_watch(gid, gen).await });
+    }
+
+    /// Was als Nächstes läuft (Repeat, Queue, Standard-Playlist, Autoplay-Vorschlag).
+    pub fn next_preview(&self, gid: u64) -> Option<QueuedTrack> {
+        let repeat = self.settings.get(gid).repeat_mode;
+        let autoplay = self.settings.get(gid).autoplay;
+        let p = self.player(gid);
+        let pl = p.lock();
+        if repeat == RepeatMode::Single {
+            if let Some(c) = &pl.current {
+                return Some(c.track.clone());
+            }
+        }
+        if let Some(t) = pl.queue.list.first().or_else(|| pl.default_queue.front()) {
+            return Some(t.clone());
+        }
+        if repeat == RepeatMode::All {
+            if let Some(c) = &pl.current {
+                return Some(c.track.clone());
+            }
+        }
+        if autoplay {
+            return pl.autoplay_next.clone();
+        }
+        None
+    }
+
+    /// Beobachtet den laufenden Track: ~40 s vor Ende Autoplay-Vorschlag sicherstellen, ~12 s vor Ende
+    /// den Stream des nächsten Tracks vorstarten (yt-dlp + ffmpeg laufen schon, Puffer ist voll).
+    async fn preload_watch(self: Arc<Self>, gid: u64, gen: u64) {
+        let duration = {
+            let p = self.player(gid);
+            let pl = p.lock();
+            match pl.current.as_ref().filter(|c| c.gen == gen) {
+                Some(c) => c.track.info.duration_ms,
+                None => return,
+            }
+        };
+        let Some(duration) = duration.filter(|d| *d > 20_000) else { return };
+        let mut autoplay_checked = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.player(gid).lock().current.as_ref().map(|c| c.gen) != Some(gen) {
+                return;
+            }
+            let remaining = duration.saturating_sub(self.position_ms(gid).await);
+            if remaining < 40_000 && !autoplay_checked {
+                autoplay_checked = true;
+                let need = self.settings.get(gid).autoplay && {
+                    let p = self.player(gid);
+                    let pl = p.lock();
+                    pl.queue.is_empty() && pl.default_queue.is_empty() && pl.autoplay_next.is_none()
+                };
+                if need {
+                    self.refresh_autoplay(gid, false).await;
+                }
+            }
+            if remaining < 12_000 {
+                self.preload_next(gid).await;
+                return;
+            }
+        }
+    }
+
+    async fn preload_next(self: &Arc<Self>, gid: u64) {
+        let Some(next) = self.next_preview(gid) else { return };
+        if next.start_ms != 0 || next.info.duration_ms.is_none() {
+            return;
+        }
+        if self.player(gid).lock().preload.as_ref().map(|p| p.url == next.info.url).unwrap_or(false) {
+            return;
+        }
+        match self.ytdl.open(&next.info, 0, false).await {
+            Ok((input, errlog)) => {
+                let p = self.player(gid);
+                let mut pl = p.lock();
+                // Nur behalten, wenn es immer noch der nächste ist und noch etwas läuft
+                if pl.current.is_some() {
+                    tracing::debug!("Guild {gid}: '{}' vorgestartet", next.info.title);
+                    pl.preload = Some(Preload { url: next.info.url.clone(), input, errlog, at: Instant::now() });
+                }
+            }
+            Err(e) => tracing::debug!("Guild {gid}: Vorstarten von '{}' fehlgeschlagen: {e}", next.info.title),
         }
     }
 
@@ -503,6 +647,10 @@ impl Bot {
             pl.default_queue.clear();
             pl.next_gen();
             pl.paused = false;
+            pl.preload = None;
+            pl.autoplay_next = None;
+            pl.autoplay_pool.clear();
+            pl.autoplay_seed = None;
             let cur = pl.current.take();
             if let Some(c) = &cur {
                 push_history(&mut pl, &c.track);
@@ -629,63 +777,217 @@ impl Bot {
         Some(title)
     }
 
-    /// Autoplay: nächsten ähnlichen Song über den YouTube-Mix (`list=RD<id>`) holen.
-    pub async fn autoplay_next(self: &Arc<Self>, gid: u64) -> bool {
+    fn autoplay_allowed(&self, gid: u64) -> bool {
         // MUSICBOT_AUTOPLAY_ALONE=1: auch ohne Zuhörer (nur zum Testen)
         let alone_ok = std::env::var("MUSICBOT_AUTOPLAY_ALONE").is_ok();
-        if !self.in_voice(gid) || (self.is_alone(gid) && !alone_ok) {
-            tracing::info!("Guild {gid}: Autoplay übersprungen (nicht verbunden oder allein im Kanal)");
+        self.in_voice(gid) && (!self.is_alone(gid) || alone_ok)
+    }
+
+    /// Startet den vorab berechneten Autoplay-Vorschlag (falls vorhanden). `true` = läuft.
+    fn start_autoplay_candidate(self: &Arc<Self>, gid: u64) -> bool {
+        if !self.autoplay_allowed(gid) {
             return false;
         }
-        let (seed, seed_info, recent): (Option<String>, Option<crate::queue::TrackInfo>, HashSet<String>) = {
+        let cand = {
+            let p = self.player(gid);
+            let mut pl = p.lock();
+            if pl.current.is_some() {
+                return true;
+            }
+            pl.autoplay_next.take()
+        };
+        let Some(t) = cand else { return false };
+        tracing::info!("Guild {gid}: Autoplay → {} (vorbereitet)", t.info.title);
+        self.add_track(gid, t, false);
+        true
+    }
+
+    /// Autoplay-Vorschlag berechnen: ähnliche Songs zum aktuellen (bzw. letzten) YouTube-Song über den
+    /// YouTube-Mix (Web-API, ~1 s). `reroll` = anderen Vorschlag aus demselben Mix nehmen.
+    pub async fn refresh_autoplay(self: &Arc<Self>, gid: u64, reroll: bool) {
+        if self.autoplay_busy.insert(gid, ()).is_some() {
+            return;
+        }
+        self.refresh_autoplay_inner(gid, reroll).await;
+        self.autoplay_busy.remove(&gid);
+        crate::commands::music::touch_panel(self, gid);
+    }
+
+    async fn refresh_autoplay_inner(self: &Arc<Self>, gid: u64, reroll: bool) {
+        let (seed_info, recent, old_seed, old_cand) = {
             let p = self.player(gid);
             let pl = p.lock();
-            let seed_t = pl.history.iter().find(|t| t.info.youtube_id.is_some()).map(|t| t.info.clone());
+            let seed = pl
+                .current
+                .as_ref()
+                .map(|c| &c.track.info)
+                .filter(|i| i.youtube_id.is_some())
+                .or_else(|| pl.history.iter().map(|t| &t.info).find(|i| i.youtube_id.is_some()))
+                .cloned();
             let mut recent: HashSet<String> = pl.history.iter().filter_map(|t| t.info.youtube_id.clone()).collect();
             recent.extend(pl.queue.list.iter().filter_map(|t| t.info.youtube_id.clone()));
-            (seed_t.as_ref().and_then(|t| t.youtube_id.clone()), seed_t, recent)
+            if let Some(c) = &pl.current {
+                recent.extend(c.track.info.youtube_id.clone());
+            }
+            // Titel der letzten Songs – gegen "derselbe Song als Live/Remix/Lyrics-Video"
+            let mut cores: Vec<String> = pl.history.iter().take(15).map(|t| title_core(&t.info.title)).collect();
+            if let Some(c) = &pl.current {
+                cores.push(title_core(&c.track.info.title));
+            }
+            cores.retain(|c| c.len() >= 4);
+            (seed, (recent, cores), pl.autoplay_seed.clone(), pl.autoplay_next.clone())
         };
-        let Some(seed) = seed else {
-            tracing::info!("Guild {gid}: Autoplay – kein YouTube-Song im Verlauf als Ausgangspunkt");
-            return false;
+        let (recent, cores) = recent;
+        let Some(seed_info) = seed_info else {
+            tracing::info!("Guild {gid}: Autoplay – kein YouTube-Song als Ausgangspunkt");
+            return;
         };
+        let seed = seed_info.youtube_id.clone().unwrap_or_default();
         let cfg = self.cfg();
-        let usable = |t: &crate::queue::TrackInfo| {
+        let usable = |t: &TrackInfo| {
+            let core = title_core(&t.title);
             t.youtube_id.as_ref().map(|id| id != &seed && !recent.contains(id)).unwrap_or(false)
                 && !cfg.is_too_long(t.duration_ms)
                 && t.duration_ms.map(|d| d > 30_000 && d < 15 * 60_000).unwrap_or(false)
+                && !cores.iter().any(|c| core.contains(c.as_str()) || (core.len() >= 4 && c.contains(core.as_str())))
         };
-        // 1. YouTube-Mix (ähnliche Songs)
-        let url = format!("https://www.youtube.com/watch?v={seed}&list=RD{seed}");
-        let mut pick = match self.ytdl.load(&url).await {
-            Ok(crate::ytdl::LoadResult::Playlist { tracks, .. }) => tracks.into_iter().find(|t| usable(t)),
-            Ok(_) => None,
-            Err(e) => {
-                tracing::warn!("Autoplay-Mix für {seed}: {e}");
-                None
-            }
-        };
-        // 2. Fallback (manche Videos haben keinen Mix): Suche nach Kanal bzw. Titel
-        if pick.is_none() {
-            let q = seed_info.as_ref().map(|t| t.author.clone().unwrap_or_else(|| t.title.clone())).unwrap_or_default();
-            if !q.is_empty() {
-                if let Ok(res) = self.ytdl.search("ytsearch", &q, 10).await {
-                    pick = res.into_iter().find(|t| usable(t));
+        // Gleicher Ausgangspunkt und schon ein gültiger Vorschlag → nichts zu tun
+        if !reroll && old_seed.as_deref() == Some(seed.as_str()) {
+            if let Some(c) = &old_cand {
+                if usable(&c.info) {
+                    return;
                 }
             }
         }
+        let mut pool: Vec<TrackInfo> = if old_seed.as_deref() == Some(seed.as_str()) { self.player(gid).lock().autoplay_pool.clone() } else { Vec::new() };
+        if pool.iter().filter(|t| usable(t)).count() == 0 {
+            pool = match self.ytdl.related(&seed).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("Autoplay-Mix für {seed}: {e}");
+                    Vec::new()
+                }
+            };
+            // Fallback (manche Videos haben keinen Mix): Suche nach Kanal bzw. Titel
+            if pool.iter().filter(|t| usable(t)).count() == 0 {
+                let q = seed_info.author.clone().unwrap_or_else(|| seed_info.title.clone());
+                if let Ok(res) = self.ytdl.search("ytsearch", &q, 10).await {
+                    pool.extend(res);
+                }
+            }
+        }
+        // Beim Neu-Würfeln den bisherigen Vorschlag überspringen
+        let skip = if reroll { old_cand.as_ref().and_then(|c| c.info.youtube_id.clone()) } else { None };
+        pool.retain(|t| usable(t) && t.youtube_id != skip);
+        let pick = if pool.is_empty() { None } else { Some(pool.remove(0)) };
         let Some(info) = pick else {
             tracing::info!("Guild {gid}: Autoplay – nichts Passendes gefunden");
-            return false;
+            let p = self.player(gid);
+            let mut pl = p.lock();
+            pl.autoplay_next = None;
+            pl.autoplay_seed = Some(seed);
+            return;
         };
-        // Nur wenn inzwischen nichts anderes gestartet wurde
-        if self.player(gid).lock().current.is_some() {
+        tracing::info!("Guild {gid}: Autoplay-Vorschlag: {}", info.title);
+        {
+            let p = self.player(gid);
+            let mut pl = p.lock();
+            pl.autoplay_next = Some(QueuedTrack { info: info.clone(), requester: autoplay_requester(), start_ms: 0 });
+            pl.autoplay_pool = pool;
+            pl.autoplay_seed = Some(seed);
+            // Ein evtl. vorgestarteter Stream für den alten Vorschlag ist nutzlos
+            if pl.preload.as_ref().map(|p| p.url != info.url).unwrap_or(false) && pl.queue.is_empty() {
+                pl.preload = None;
+            }
+        }
+        // Info-JSON vorab holen → Start ohne Wartezeit
+        let bot = self.clone();
+        tokio::spawn(async move {
+            let _ = bot.ytdl.prefetch(&info).await;
+        });
+    }
+
+    /// Autoplay, wenn nichts läuft (Queue leer, kein vorbereiteter Vorschlag): berechnen und starten.
+    pub async fn autoplay_next(self: &Arc<Self>, gid: u64) -> bool {
+        if !self.autoplay_allowed(gid) {
+            tracing::info!("Guild {gid}: Autoplay übersprungen (nicht verbunden oder allein im Kanal)");
+            return false;
+        }
+        if self.start_autoplay_candidate(gid) {
             return true;
         }
-        tracing::info!("Guild {gid}: Autoplay → {}", info.title);
-        let requester = Requester { id: 0, name: "Autoplay".into(), avatar: None };
-        self.add_track(gid, QueuedTrack { info, requester, start_ms: 0 }, false);
-        true
+        self.refresh_autoplay(gid, false).await;
+        self.start_autoplay_candidate(gid)
+    }
+
+    /// Nach dem Einschalten von Autoplay: Vorschlag berechnen bzw. sofort losspielen.
+    pub fn on_autoplay_toggled(self: &Arc<Self>, gid: u64) {
+        let on = self.settings.get(gid).autoplay;
+        let bot = self.clone();
+        if !on {
+            let p = self.player(gid);
+            let mut pl = p.lock();
+            pl.autoplay_next = None;
+            if pl.queue.is_empty() {
+                pl.preload = None;
+            }
+            return;
+        }
+        let idle = self.player(gid).lock().current.is_none();
+        tokio::spawn(async move {
+            if idle {
+                if bot.in_voice(gid) {
+                    bot.autoplay_next(gid).await;
+                }
+            } else {
+                bot.refresh_autoplay(gid, false).await;
+            }
+        });
+    }
+
+    /// Statistik-Tick: alle Server, in denen der Bot im Sprachkanal ist.
+    pub async fn stats_tick(&self) {
+        let Some(ctx) = self.ctx() else { return };
+        let me = ctx.cache.current_user().id;
+        let gids: Vec<u64> = self.players.iter().map(|e| *e.key()).collect();
+        for gid in gids {
+            let Some(ch) = self.bot_voice_channel(gid) else { continue };
+            if self.songbird.get(GuildId::new(gid)).is_none() {
+                continue;
+            }
+            let (playing, track) = {
+                let p = self.player(gid);
+                let pl = p.lock();
+                let playing = !pl.paused && pl.current.as_ref().map(|c| c.handle.is_some()).unwrap_or(false);
+                (playing, pl.current.as_ref().map(|c| (c.track.info.url.clone(), c.track.requester.id)))
+            };
+            let sample = {
+                let Some(guild) = ctx.cache.guild(GuildId::new(gid)) else { continue };
+                let members = guild
+                    .voice_states
+                    .values()
+                    .filter(|vs| vs.channel_id == Some(ch) && vs.user_id != me)
+                    .filter_map(|vs| {
+                        let m = guild.members.get(&vs.user_id).cloned().or_else(|| vs.member.clone())?;
+                        if m.user.bot {
+                            return None;
+                        }
+                        let name = m.nick.clone().or_else(|| m.user.global_name.clone()).unwrap_or_else(|| m.user.name.clone());
+                        Some((vs.user_id.get(), name, Some(m.face()), !(vs.deaf || vs.self_deaf)))
+                    })
+                    .collect();
+                crate::stats::Sample {
+                    gid,
+                    guild_name: guild.name.clone(),
+                    channel: ch.get(),
+                    channel_name: guild.channels.get(&ch).map(|c| c.name.clone()).unwrap_or_default(),
+                    playing,
+                    members,
+                    track,
+                }
+            };
+            self.stats.record(&sample);
+        }
     }
 
     /// Presence: Song im Status (songinstatus) oder konfiguriertes Spiel.
@@ -782,7 +1084,31 @@ fn new_current(track: QueuedTrack, gen: u64) -> Current {
         skipped: false,
         attempt: 0,
         errlog: None,
+        counted: false,
     }
+}
+
+/// Kern eines Songtitels zum Vergleichen: klein, ohne (…)/[…], ohne "official video" o.ä.
+/// "The Weeknd - Save Your Tears (Official Music Video)" → "the weeknd - save your tears"
+pub fn title_core(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for c in title.to_lowercase().chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.split(['|', '/']).next().unwrap_or("").to_string();
+    let mut out = out.replace("official music video", "").replace("official video", "").replace("official audio", "").replace("lyrics", "").replace("lyric video", "");
+    out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    out.trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+}
+
+pub fn autoplay_requester() -> Requester {
+    Requester { id: 0, name: "Autoplay".into(), avatar: None }
 }
 
 #[derive(Clone)]
@@ -840,4 +1166,16 @@ fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     s.get(..prefix.len())
         .filter(|p| p.eq_ignore_ascii_case(prefix))
         .map(|_| &s[prefix.len()..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_core;
+
+    #[test]
+    fn title_cores() {
+        assert_eq!(title_core("The Weeknd - Save Your Tears (Official Music Video)"), "the weeknd - save your tears");
+        assert_eq!(title_core("The Weeknd - Save Your Tears / In Your Eyes (Live on The 2020 AMAs)"), "the weeknd - save your tears");
+        assert_eq!(title_core("Daft Punk - Around the World [Official Audio]"), "daft punk - around the world");
+    }
 }

@@ -102,17 +102,17 @@ pub async fn run(base: PathBuf, inputs: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Dekodiert `secs` Sekunden über dieselbe Prozesskette wie beim Abspielen.
+/// Dekodiert `secs` Sekunden über dieselbe Prozesskette wie beim Abspielen (inkl. Schnellstart).
 async fn decode_seconds(yt: &Ytdl, info: &TrackInfo, start_ms: u64, secs: u64) -> Result<usize, String> {
-    yt.prefetch(info).await?;
-    let (mut children, log) = yt.spawn_pcm(info, start_ms, false).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let (mut stream, _log) = yt.open_pcm(info, start_ms, false).await?;
+    println!("  erstes Audio nach {:?}", t.elapsed());
     let want = (secs * 48000 * 2 * 4) as usize;
-    let mut stdout = children.last_mut().unwrap().stdout.take().unwrap();
     let n = tokio::task::spawn_blocking(move || {
         let mut buf = vec![0u8; 65536];
         let mut total = 0usize;
         while total < want {
-            match stdout.read(&mut buf) {
+            match stream.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => total += n,
             }
@@ -121,12 +121,5 @@ async fn decode_seconds(yt: &Ytdl, info: &TrackInfo, start_ms: u64, secs: u64) -
     })
     .await
     .map_err(|e| e.to_string())?;
-    for mut c in children {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    if n == 0 {
-        return Err(log.lock().join(" | "));
-    }
     Ok(n.min(want))
 }

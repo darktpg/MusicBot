@@ -1,5 +1,45 @@
 # Changelog
 
+## v2.1.0 – 2026-12-23
+Schneller, stabiler Klang, neues Dashboard mit Statistik.
+
+**Schneller**
+- **Start ~2,5 s statt ~10 s**: Beim ersten Abspielen fragt der Bot zwei YouTube-Clients gleichzeitig ab
+  (Schnellstart `visionos` ohne Werbe-Wartezeit + Standard als Absicherung). YouTube erzwang beim
+  Standard-Client ~4 s Pause („Werbung“), die yt-dlp abwartet – das entfällt meistens.
+- **Suche ~0,5 s statt 2–3 s** (`/play`, `/search`, Dashboard) direkt über YouTubes Web-API, Fallback yt-dlp.
+- Voice-Beitritt und Suche laufen **parallel**.
+- **Autoplay ohne Pause**: Der nächste Vorschlag wird schon beim Songstart berechnet (Mix über die Web-API:
+  1 s statt 23 s), vorab aufgelöst und ~12 s vor Songende **vorgestartet** → Übergang ohne Lücke.
+  Gilt auch für den nächsten Song in der Queue.
+- Eigener yt-dlp-Cache-Ordner (`cache/`) – Player-Daten bleiben auch unter systemd erhalten.
+- Installer nutzt bei Python ≥ 3.10 die schnell startende yt-dlp-Version (statt sich bei jedem Aufruf
+  entpackender Einzeldatei).
+
+**Klang**
+- **Keine Schwankungen von Tonhöhe/Tempo mehr**: Audio wird in einem 30-s-Puffer zwischengespeichert,
+  der Audio-Mixer wartet nie mehr auf Download oder Dekoder. yt-dlp/ffmpeg/deno laufen mit niedriger
+  CPU-Priorität, damit das Vorladen des nächsten Songs die Wiedergabe nicht stört.
+- Fehler (z.B. 403) werden erkannt, bevor ein Song startet – der zweite Weg übernimmt sofort.
+
+**Autoplay**
+- „Als Nächstes“ zeigt den Autoplay-Vorschlag im **Player-Panel** und im **Dashboard** (mit Status
+  „vorgeladen“/„startbereit“), Button **🔄 Anderer Vorschlag**; im Dashboard zusätzlich „In die Queue“.
+- Keine Doppelten mehr als Live-/Remix-/Lyrics-Version desselben Songs.
+
+**Dashboard (komplett neu)**
+- Nutzt die volle Bildschirmfläche: Seitenleiste mit allen Servern (inkl. „spielt gerade“), Player in bis
+  zu 3 Spalten (Läuft gerade · Warteschlange · Suche), Spalten scrollen einzeln.
+- **Handy**: Navigation unten, Menü mit Server-Liste, Mini-Player, Suche/Queue/Verlauf als Tabs.
+- Zuhörer im Sprachkanal, „Jetzt spielen“ für Queue-Einträge, Verlauf „als Nächstes“.
+- **Statistik**: Wer war wie lange mit dem Bot in welchem Sprachkanal (anwesend/zugehört), Songs pro
+  Nutzer, Musik pro Tag, Sprachkanäle, meistgespielte Songs, Tageszeit, Wochentage; Zeitraum 7/30/90/365
+  Tage oder alles, pro Server oder gesamt, **CSV-Export**. Gespeichert in `stats.json`.
+- Systemanzeige: Laufzeit, Speicher, CPU-Last.
+
+**Neue Einstellungen** (`config.toml` → `[ytdlp]`): `fast_client` (Standard `visionos`, leer = aus),
+`fast_search` (Web-API für Suche/Autoplay), `low_priority`.
+
 ## v2.0.0 – 2026-12-21
 Neues Bedienkonzept: weniger Befehle, ein Player-Panel, alles mit Buttons und Menüs.
 

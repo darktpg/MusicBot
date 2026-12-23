@@ -18,7 +18,7 @@ impl Bot {
         let playing = self.is_playing(gid);
         let pos = if playing { self.position_ms(gid).await } else { 0 };
         let settings = self.settings.get(gid);
-        let (cur, next, qlen, qtotal, paused, volume, votes, has_history) = {
+        let (cur, next, qlen, qtotal, paused, volume, votes, has_history, auto_next) = {
             let p = self.player(gid);
             let pl = p.lock();
             (
@@ -30,8 +30,10 @@ impl Bot {
                 pl.volume,
                 pl.votes.len(),
                 !pl.history.is_empty(),
+                pl.autoplay_next.clone().filter(|_| settings.autoplay && pl.queue.is_empty() && pl.default_queue.is_empty()),
             )
         };
+        let preloaded = self.player(gid).lock().preload.as_ref().map(|p| p.url.clone());
         let colour = self.bot_colour(gid);
         let mut eb = CreateEmbed::new().colour(colour);
         match &cur {
@@ -74,6 +76,14 @@ impl Bot {
                 lines.push_str(&format!("*… und {} weitere*", qlen - next.len()));
             }
             eb = eb.field(format!("Als Nächstes · {} Titel · {}", qlen, format_time(Some(qtotal))), lines, false);
+        } else if let Some(a) = &auto_next {
+            let ready = if preloaded.as_deref() == Some(a.info.url.as_str()) { " · ⚡ bereit" } else { "" };
+            let by = a.info.author.as_ref().map(|x| format!(" · {}", escape_md(x))).unwrap_or_default();
+            eb = eb.field(
+                format!("📻 Als Nächstes (Autoplay){ready}"),
+                format!("[{}]({}){} `{}`", escape_md(&truncate(&a.info.title, 80)), a.info.url, by, format_time(a.info.duration_ms)),
+                false,
+            );
         }
         let mut footer = format!("{} {} · ", settings.queue_type.emoji(), settings.queue_type.name());
         footer.push_str(&match settings.repeat_mode {
@@ -113,10 +123,11 @@ impl Bot {
                 .style(if settings.autoplay { ButtonStyle::Success } else { ButtonStyle::Secondary }),
             CreateButton::new("p_lyrics").emoji('🎤').label("Lyrics").style(ButtonStyle::Secondary).disabled(off),
             CreateButton::new("p_history").emoji('🕘').label("Verlauf").style(ButtonStyle::Secondary).disabled(!has_history),
+            CreateButton::new("p_apnext").emoji('🔄').label("Anderer Vorschlag").style(ButtonStyle::Secondary).disabled(auto_next.is_none()),
         ]);
         // Schlüssel für "hat sich etwas geändert?" (Fortschritt sekundengenau reicht)
         let key = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}",
             cur.as_ref().map(|(t, l)| (&t.info.url, *l)),
             pos / 1000,
             paused,
@@ -124,7 +135,9 @@ impl Bot {
             qlen,
             footer,
             next.first().map(|t| t.info.url.clone()).unwrap_or_default(),
-            has_history
+            has_history,
+            auto_next.as_ref().map(|a| &a.info.url),
+            preloaded
         );
         (eb, vec![row1, row2, row3], key)
     }

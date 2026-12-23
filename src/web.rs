@@ -49,6 +49,8 @@ pub fn start(bot: Arc<Bot>) {
         .route("/api/ytdlp", get(ytdlp_info))
         .route("/api/ytdlp/update", post(ytdlp_update))
         .route("/api/logs", get(logs))
+        .route("/api/stats", get(stats))
+        .route("/api/stats/reset", post(stats_reset))
         .route("/api/restart", post(restart))
         .route("/api/update", post(upload_update).layer(DefaultBodyLimit::max(400 * 1024 * 1024)))
         .with_state(state);
@@ -178,7 +180,7 @@ async fn status_json(bot: &Arc<Bot>) -> Value {
             let gidu = gid.get();
             let settings = bot.settings.get(gidu);
             let pos = bot.position_ms(gidu).await;
-            let (current, queue, paused, volume, history) = {
+            let (current, queue, paused, volume, history, autoplay_next, preload_url, autoplay_busy) = {
                 let p = bot.player(gidu);
                 let pl = p.lock();
                 (
@@ -191,7 +193,41 @@ async fn status_json(bot: &Arc<Bot>) -> Value {
                     pl.paused,
                     pl.volume,
                     pl.history.iter().take(30).map(track_json).collect::<Vec<_>>(),
+                    pl.autoplay_next.as_ref().filter(|_| settings.autoplay).map(track_json),
+                    pl.preload.as_ref().map(|p| p.url.clone()),
+                    bot.autoplay_busy.contains_key(&gidu),
                 )
+            };
+            // Nächster Track: Info vorab geladen ("cached") bzw. Stream schon vorgestartet ("ready")
+            let next = bot.next_preview(gidu);
+            let next_state = next.as_ref().map(|t| {
+                json!({
+                    "url": t.info.url,
+                    "cached": bot.ytdl.is_cached(&t.info),
+                    "ready": preload_url.as_deref() == Some(t.info.url.as_str()),
+                })
+            });
+            let vc = bot.bot_voice_channel(gidu);
+            let listeners: Vec<Value> = match vc {
+                Some(ch) => {
+                    let me = ctx.cache.current_user().id;
+                    g.voice_states
+                        .values()
+                        .filter(|vs| vs.channel_id == Some(ch) && vs.user_id != me)
+                        .filter_map(|vs| {
+                            let m = g.members.get(&vs.user_id).cloned().or_else(|| vs.member.clone())?;
+                            (!m.user.bot).then(|| {
+                                json!({
+                                    "id": vs.user_id.to_string(),
+                                    "name": m.nick.clone().or_else(|| m.user.global_name.clone()).unwrap_or_else(|| m.user.name.clone()),
+                                    "avatar": m.face(),
+                                    "deaf": vs.deaf || vs.self_deaf,
+                                })
+                            })
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
             };
             let qlen = bot.player(gidu).lock().queue.len();
             guilds.push(json!({
@@ -200,6 +236,8 @@ async fn status_json(bot: &Arc<Bot>) -> Value {
                 "text_channels": text, "voice_channels": voice, "roles": roles,
                 "current": current, "position": pos, "paused": paused, "volume": volume,
                 "queue": queue, "queue_length": qlen, "history": history,
+                "autoplay_next": autoplay_next, "autoplay_busy": autoplay_busy, "next": next_state,
+                "listeners": listeners,
                 "panel": bot.panels.get(&gidu).map(|e| e.value().0.to_string()),
                 "settings": {
                     "text_channel_id": settings.text_channel_id.to_string(),
@@ -221,6 +259,7 @@ async fn status_json(bot: &Arc<Bot>) -> Value {
         "user": user,
         "owner": bot.owner().to_string(),
         "uptime": bot.started.elapsed().as_secs(),
+        "system": system_json(),
         "guilds": guilds,
         "playlists": crate::playlists::names(&bot.playlists_dir()),
     })
@@ -264,6 +303,9 @@ async fn guild_settings(State(s): State<AppState>, headers: HeaderMap, Path(id):
         }
     });
     bot.player(id).lock().queue.kind = updated.queue_type;
+    if v.get("autoplay").is_some() {
+        bot.on_autoplay_toggled(id);
+    }
     if let Some(vol) = v.get("volume").and_then(Value::as_u64) {
         bot.set_volume(id, vol.min(150) as u32);
     }
@@ -322,13 +364,43 @@ async fn control(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<u
             });
         }
         "autoplay" => {
-            let on = bot.settings.update(id, |s| s.autoplay = v.get("value").and_then(Value::as_bool).unwrap_or(!s.autoplay)).autoplay;
-            if on && bot.in_voice(id) && bot.player(id).lock().current.is_none() {
+            bot.settings.update(id, |s| s.autoplay = v.get("value").and_then(Value::as_bool).unwrap_or(!s.autoplay));
+            bot.on_autoplay_toggled(id);
+        }
+        "autoplay_reroll" => bot.refresh_autoplay(id, true).await,
+        "autoplay_keep" => {
+            // Vorschlag fest in die Queue übernehmen
+            let t = bot.player(id).lock().autoplay_next.take();
+            if let Some(t) = t {
+                bot.add_track(id, t, false);
                 let b = bot.clone();
-                tokio::spawn(async move {
-                    b.autoplay_next(id).await;
-                });
+                tokio::spawn(async move { b.refresh_autoplay(id, false).await });
             }
+        }
+        "skipto" => {
+            let i = v.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            {
+                let p = bot.player(id);
+                let mut pl = p.lock();
+                if i >= pl.queue.len() {
+                    return Err(err(StatusCode::BAD_REQUEST, "Ungültiger Index"));
+                }
+                pl.queue.skip(i);
+            }
+            bot.skip(id);
+        }
+        "play_now" => {
+            // Queue-Eintrag nach vorn holen und sofort spielen
+            let i = v.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            {
+                let p = bot.player(id);
+                let mut pl = p.lock();
+                if i >= pl.queue.len() {
+                    return Err(err(StatusCode::BAD_REQUEST, "Ungültiger Index"));
+                }
+                pl.queue.move_item(i, 0);
+            }
+            bot.skip(id);
         }
         "replay" => {
             let i = v.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
@@ -367,20 +439,32 @@ struct PlayReq {
 async fn play(State(s): State<AppState>, headers: HeaderMap, Path(id): Path<u64>, Json(req): Json<PlayReq>) -> ApiResult {
     authed(&s, &headers)?;
     let bot = &s.bot;
-    if !bot.in_voice(id) {
-        let ch = req
-            .channel_id
-            .as_deref()
-            .and_then(|c| c.parse::<u64>().ok())
-            .filter(|c| *c != 0)
-            .or_else(|| Some(bot.settings.get(id).voice_channel_id).filter(|c| *c != 0))
-            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Bitte einen Sprachkanal wählen"))?;
-        bot.join(id, ChannelId::new(ch)).await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("Join fehlgeschlagen: {e}")))?;
-    }
+    let channel = if bot.in_voice(id) {
+        None
+    } else {
+        Some(
+            req.channel_id
+                .as_deref()
+                .and_then(|c| c.parse::<u64>().ok())
+                .filter(|c| *c != 0)
+                .or_else(|| Some(bot.settings.get(id).voice_channel_id).filter(|c| *c != 0))
+                .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Bitte einen Sprachkanal wählen"))?,
+        )
+    };
+    // Voice-Join und Suche/Extraktion gleichzeitig
+    let join = async {
+        match channel {
+            Some(ch) => bot.join(id, ChannelId::new(ch)).await,
+            None => Ok(()),
+        }
+    };
+    let query = req.query.trim().to_string();
+    let (joined, loaded) = tokio::join!(join, crate::commands::music::resolve_input(bot, &query));
+    joined.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("Join fehlgeschlagen: {e}")))?;
     let requester = Requester { id: bot.owner(), name: "Dashboard".into(), avatar: None };
-    let msg = crate::commands::music::load_and_queue(bot, id, requester, req.query.trim(), req.next, None).await;
+    let msg = crate::commands::music::queue_loaded(bot, id, requester, &query, loaded, req.next, None).await;
     let cfg = bot.cfg();
-    let clean = msg.replace(&cfg.success, "").replace(&cfg.warning, "").replace(&cfg.error, "").replace("**", "").replace('`', "");
+    let clean = msg.replace(&cfg.success, "").replace(&cfg.warning, "").replace(&cfg.error, "").replace("**", "").replace(['`', '\\'], "");
     if msg.starts_with(&cfg.error) || msg.starts_with(&cfg.warning) {
         return Err(err(StatusCode::BAD_REQUEST, clean.trim().to_string()));
     }
@@ -525,6 +609,51 @@ async fn delete_cookies(State(s): State<AppState>, headers: HeaderMap) -> ApiRes
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+struct StatsQ {
+    #[serde(default)]
+    guild: String,
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+async fn stats(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<StatsQ>) -> ApiResult {
+    authed(&s, &headers)?;
+    let guild = q.guild.parse::<u64>().ok().filter(|g| *g != 0);
+    let days = q.days.filter(|d| *d > 0);
+    let bot = s.bot.clone();
+    let report = tokio::task::spawn_blocking(move || bot.stats.report(guild, days))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
+}
+
+async fn stats_reset(State(s): State<AppState>, headers: HeaderMap, Json(v): Json<Value>) -> ApiResult {
+    authed(&s, &headers)?;
+    let guild = v.get("guild").map(parse_id).filter(|g| *g != 0);
+    s.bot.stats.reset(guild);
+    s.bot.stats.save();
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Speicher (RSS) des Bots und Systemlast – für die Statusanzeige im Dashboard.
+fn system_json() -> Value {
+    let rss_mb = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| {
+        t.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<f64>().ok()).map(|kb| (kb / 1024.0 * 10.0).round() / 10.0)
+    });
+    let mut load = [0f64; 3];
+    // SAFETY: getloadavg schreibt höchstens 3 Werte in das übergebene Array
+    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    json!({
+        "rss_mb": rss_mb,
+        "load": if n == 3 { json!(load.iter().map(|l| (l * 100.0).round() / 100.0).collect::<Vec<_>>()) } else { Value::Null },
+        "cpus": cpus,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    })
+}
+
 async fn ytdlp_info(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
     authed(&s, &headers)?;
     let deno = tokio::process::Command::new("deno")
@@ -562,6 +691,7 @@ async fn logs(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
 async fn restart(State(s): State<AppState>, headers: HeaderMap) -> ApiResult {
     authed(&s, &headers)?;
     tracing::info!("Neustart über das Dashboard angefordert");
+    s.bot.stats.save();
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         crate::update::restart_self();
@@ -576,6 +706,7 @@ async fn upload_update(State(s): State<AppState>, headers: HeaderMap, body: Byte
         return Err(err(StatusCode::BAD_REQUEST, "Keine Datei empfangen"));
     }
     tracing::info!("Update-ZIP empfangen ({} MB)", body.len() / 1024 / 1024);
+    s.bot.stats.save();
     let base = s.bot.base.clone();
     let res = tokio::task::spawn_blocking(move || crate::update::apply_zip(&base, &body))
         .await

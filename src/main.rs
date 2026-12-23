@@ -5,12 +5,15 @@ mod bot;
 mod commands;
 mod config;
 mod logbuf;
+mod innertube;
 mod lyrics;
 mod panel;
 mod playlists;
 mod queue;
 mod selftest;
 mod settings;
+mod stats;
+mod stream;
 mod update;
 mod userdata;
 mod util;
@@ -225,6 +228,22 @@ fn start_background_tasks(bot: Arc<Bot>) {
             b.alone_tick().await;
         }
     });
+    // Statistik: alle 10 s zählen, jede Minute speichern
+    let b = bot.clone();
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(Duration::from_secs(stats::TICK));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut n = 0u64;
+        loop {
+            iv.tick().await;
+            b.stats_tick().await;
+            n += 1;
+            if n % 6 == 0 {
+                let b2 = b.clone();
+                let _ = tokio::task::spawn_blocking(move || b2.stats.save()).await;
+            }
+        }
+    });
     // yt-dlp aktuell halten (YouTube ändert sich ständig)
     let b = bot.clone();
     tokio::spawn(async move {
@@ -314,6 +333,8 @@ async fn main() -> anyhow::Result<()> {
         alone_since: DashMap::new(),
         logs,
         started: Instant::now(),
+        stats: stats::Stats::load(base.join("stats.json")),
+        autoplay_busy: DashMap::new(),
     });
 
     tracing::info!("yt-dlp: {} ({})", bot.ytdl.version().await, bot.ytdl.binary().display());
@@ -338,9 +359,21 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let shard_manager = client.shard_manager.clone();
+    let b = bot.clone();
     tokio::spawn(async move {
+        // Ctrl+C oder SIGTERM (systemctl stop/restart)
+        #[cfg(unix)]
+        {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM-Handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("Beende…");
+        b.stats.save();
         shard_manager.shutdown_all().await;
     });
 

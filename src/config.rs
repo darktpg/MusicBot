@@ -70,6 +70,13 @@ pub struct YtdlpConfig {
     pub cookies: String,
     /// Anzahl Suchergebnisse bei /search
     pub search_results: u32,
+    /// Schnellstart: YouTube-Client, der parallel zu den Standard-Clients abgefragt wird (ohne
+    /// Werbe-Wartezeit, ~2 s statt ~7 s). Leer = aus. Fällt bei Fehlern automatisch auf Standard zurück.
+    pub fast_client: String,
+    /// Schnelle Suche/Autoplay direkt über YouTubes Web-API statt über yt-dlp
+    pub fast_search: bool,
+    /// yt-dlp/ffmpeg mit niedriger CPU-Priorität starten (verhindert Aussetzer beim Vorladen)
+    pub low_priority: bool,
 }
 
 impl Default for WebConfig {
@@ -80,7 +87,15 @@ impl Default for WebConfig {
 
 impl Default for YtdlpConfig {
     fn default() -> Self {
-        Self { path: String::new(), extra_args: Vec::new(), cookies: "cookies.txt".into(), search_results: 5 }
+        Self {
+            path: String::new(),
+            extra_args: Vec::new(),
+            cookies: "cookies.txt".into(),
+            search_results: 5,
+            fast_client: "visionos".into(),
+            fast_search: true,
+            low_priority: true,
+        }
     }
 }
 

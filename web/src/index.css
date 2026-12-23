@@ -73,6 +73,8 @@
     --chart-4: oklch(0.505 0.213 27.518);
     --chart-5: oklch(0.444 0.177 26.899);
     --radius: 0.625rem;
+    /* Diagramm-Serie (validierte Referenzpalette, Slot 1) */
+    --series-1: #257de0;
     --sidebar: oklch(0.985 0 0);
     --sidebar-foreground: oklch(0.141 0.005 285.823);
     --sidebar-primary: oklch(0.577 0.245 27.325);
@@ -84,6 +86,7 @@
 }
 
 .dark {
+    --series-1: #338ced;
     --background: oklch(0.141 0.005 285.823);
     --foreground: oklch(0.985 0 0);
     --card: oklch(0.21 0.006 285.885);
@@ -128,3 +131,8 @@
     @apply font-sans;
     }
 }
+@keyframes eq {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+[class*="animate-[eq"] { transform-origin: bottom; }

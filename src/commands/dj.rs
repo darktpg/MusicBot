@@ -137,6 +137,7 @@ pub async fn autoplay(ctx: &Ctx) {
     let current = ctx.bot.settings.get(ctx.gid).autoplay;
     let value = ctx.bool("enabled").unwrap_or(!current);
     ctx.bot.settings.update(ctx.gid, |s| s.autoplay = value);
+    ctx.bot.on_autoplay_toggled(ctx.gid);
     touch_panel(&ctx.bot, ctx.gid);
     ctx.success(if value {
         "📻 Autoplay ist **an** – wenn die Warteschlange leer ist, laufen ähnliche Songs weiter."

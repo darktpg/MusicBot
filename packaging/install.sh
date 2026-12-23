@@ -31,11 +31,11 @@ step "Systempakete installieren (ffmpeg, curl, unzip)"
 if command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq ffmpeg curl unzip ca-certificates >/dev/null
+  apt-get install -y -qq ffmpeg curl unzip ca-certificates python3 >/dev/null
 elif command -v dnf >/dev/null; then
-  dnf install -y -q ffmpeg curl unzip ca-certificates || dnf install -y -q ffmpeg-free curl unzip ca-certificates
+  dnf install -y -q ffmpeg curl unzip ca-certificates python3 || dnf install -y -q ffmpeg-free curl unzip ca-certificates
 elif command -v pacman >/dev/null; then
-  pacman -Sy --noconfirm --needed ffmpeg curl unzip ca-certificates >/dev/null
+  pacman -Sy --noconfirm --needed ffmpeg curl unzip ca-certificates python >/dev/null
 elif command -v zypper >/dev/null; then
   zypper -n install ffmpeg curl unzip ca-certificates
 else
@@ -46,7 +46,13 @@ ok "$(ffmpeg -version | head -1)"
 
 # ---------------------------------------------------------------- yt-dlp + deno
 mkdir -p "$DIR/bin"
-step "yt-dlp installieren (Standalone, aktualisiert sich selbst)"
+step "yt-dlp installieren (aktualisiert sich selbst)"
+# Mit Python >= 3.10 die Zipapp-Version nehmen: startet in ~0,3 s. Die PyInstaller-Version
+# (yt-dlp_linux) entpackt sich bei JEDEM Aufruf neu (+1–2 s pro Song auf kleinen Servern).
+if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  YTDLP_ASSET=yt-dlp
+  ok "Python $(python3 -c 'import platform; print(platform.python_version())') gefunden – nutze die schnelle Zipapp-Version"
+fi
 curl -fsSL -o "$DIR/bin/yt-dlp.new" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/$YTDLP_ASSET"
 chmod +x "$DIR/bin/yt-dlp.new" && mv "$DIR/bin/yt-dlp.new" "$DIR/bin/yt-dlp"
 ok "yt-dlp $("$DIR/bin/yt-dlp" --version)"
@@ -119,7 +125,7 @@ else
 fi
 PW="$(sed -n 's/^password *= *"\(.*\)"/\1/p' "$DIR/config.toml" | head -1)"
 PORT="$(sed -n 's/^port *= *\([0-9]*\)/\1/p' "$DIR/config.toml" | head -1)"; PORT="${PORT:-$PORT_DEFAULT}"
-mkdir -p "$DIR/Playlists"
+mkdir -p "$DIR/Playlists" "$DIR/cache"
 
 # ---------------------------------------------------------------- Benutzer & Rechte
 RUN_USER="${SUDO_USER:-}"
