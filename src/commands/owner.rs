@@ -189,8 +189,8 @@ async fn setavatar(ctx: &Ctx) {
 }
 
 async fn setgame(ctx: &Ctx) {
-    let title = ctx.str("title");
-    let action = ctx.str("action").unwrap_or_else(|| "playing".into());
+    let title = ctx.str_exact("value");
+    let action = ctx.str_exact("type").unwrap_or_else(|| "playing".into());
     let me = ctx.sctx.cache.current_user().name.clone();
     let status = parse_status(&ctx.cfg().status).unwrap_or(serenity::all::OnlineStatus::Online);
     let Some(title) = title else {
@@ -203,7 +203,7 @@ async fn setgame(ctx: &Ctx) {
         "watching" => (ActivityData::watching(&title), format!("**{me}** is now watching `{title}`")),
         "competing" => (ActivityData::competing(&title), format!("**{me}** is now competing in `{title}`")),
         "streaming" => {
-            let user = ctx.str("url").unwrap_or_default();
+            let user = ctx.str_exact("url").unwrap_or_default();
             let url = if user.starts_with("http") { user } else { format!("https://twitch.tv/{user}") };
             match ActivityData::streaming(&title, url.as_str()) {
                 Ok(a) => (a, format!("**{me}** is now streaming `{title}`")),

@@ -43,7 +43,7 @@ pub async fn handle(ctx: &Ctx, sub: &str) {
         "create" => {
             let name = ctx.str("name").unwrap_or_default();
             match ctx.bot.userplaylists.create(ctx.uid(), &name) {
-                Ok(()) => ctx.success(format!("Playlist `{name}` angelegt. Songs hinzufügen: `/playlist add` oder ⭐ im Panel.")).await,
+                Ok(()) => ctx.success(format!("Playlist `{name}` angelegt. Songs hinzufügen: `/playlist action:add` oder ⭐ im Panel.")).await,
                 Err(e) => ctx.error(e).await,
             };
         }
@@ -169,7 +169,7 @@ async fn list(ctx: &Ctx) {
     let own = ctx.bot.userplaylists.names(ctx.uid());
     let server = crate::playlists::names(&ctx.bot.playlists_dir());
     let own_s = if own.is_empty() {
-        "*Noch keine – `/playlist create name:<…>`*".to_string()
+        "*Noch keine – `/playlist action:create name:<…>`*".to_string()
     } else {
         own.iter().map(|(n, c)| format!("`{n}` ({c})")).collect::<Vec<_>>().join("\n")
     };
@@ -211,7 +211,7 @@ async fn show(ctx: &Ctx) {
 async fn add(ctx: &Ctx) {
     let name = own_name(&ctx.str("name").unwrap_or_default());
     if ctx.bot.userplaylists.get(ctx.uid(), &name).is_none() {
-        ctx.error(format!("Du hast keine Playlist `{name}` – erst `/playlist create`.")).await;
+        ctx.error(format!("Du hast keine Playlist `{name}` – erst `/playlist action:create`.")).await;
         return;
     }
     let current = ctx.bot.player(ctx.gid).lock().current.as_ref().map(|c| c.track.info.clone());

@@ -87,7 +87,7 @@ pub async fn pause(ctx: &Ctx) {
         return;
     }
     if ctx.bot.player(ctx.gid).lock().paused {
-        ctx.warning("The player is already paused! Use `/player resume` or ⏯ to unpause!").await;
+        ctx.warning("The player is already paused! Use `/player action:resume` or ⏯ to unpause!").await;
         return;
     }
     ctx.bot.set_paused(ctx.gid, true);

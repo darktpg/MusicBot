@@ -135,12 +135,36 @@ impl Ctx {
     }
 
     /// Pfad der Unterbefehle, z.B. "remove" oder "playlist make".
+    /// Bei Befehlen mit `action`-Auswahl deren Wert (leer = Standardaktion).
     pub fn sub(&self) -> String {
-        flatten(self.cmd.data.options()).0.join(" ")
+        let path = flatten(self.cmd.data.options()).0.join(" ");
+        if !path.is_empty() {
+            return path;
+        }
+        self.str_exact("action").unwrap_or_default()
     }
 
-    fn value(&self, name: &str) -> Option<ResolvedValue<'_>> {
+    fn value_exact(&self, name: &str) -> Option<ResolvedValue<'_>> {
         flatten(self.cmd.data.options()).1.into_iter().find(|o| o.name == name).map(|o| o.value)
+    }
+    /// Die gruppierten Befehle haben allgemeine Optionen (`value`, `position`); die Handler fragen
+    /// weiter nach ihren sprechenden Namen.
+    fn value(&self, name: &str) -> Option<ResolvedValue<'_>> {
+        if let Some(v) = self.value_exact(name) {
+            return Some(v);
+        }
+        let alias = match name {
+            "from" | "page" => "position",
+            "time" | "level" | "mode" | "enabled" | "code" | "title" | "items" | "status" | "url" => "value",
+            _ => return None,
+        };
+        self.value_exact(alias)
+    }
+    pub fn str_exact(&self, name: &str) -> Option<String> {
+        match self.value_exact(name)? {
+            ResolvedValue::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+            _ => None,
+        }
     }
     pub fn str(&self, name: &str) -> Option<String> {
         match self.value(name)? {
@@ -151,12 +175,18 @@ impl Ctx {
     pub fn int(&self, name: &str) -> Option<i64> {
         match self.value(name)? {
             ResolvedValue::Integer(i) => Some(i),
+            ResolvedValue::String(s) => s.trim().trim_end_matches('%').parse().ok(),
             _ => None,
         }
     }
     pub fn bool(&self, name: &str) -> Option<bool> {
         match self.value(name)? {
             ResolvedValue::Boolean(b) => Some(b),
+            ResolvedValue::String(s) => match s.trim().to_lowercase().as_str() {
+                "an" | "on" | "ein" | "ja" | "yes" | "true" | "1" => Some(true),
+                "aus" | "off" | "nein" | "no" | "false" | "0" => Some(false),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -387,22 +417,23 @@ pub fn button(id: &str, label: &str, style: ButtonStyle) -> CreateButton {
 fn opt(kind: CommandOptionType, name: &str, desc: &str, required: bool) -> CreateCommandOption {
     CreateCommandOption::new(kind, name, desc).required(required)
 }
-fn sub(name: &str, desc: &str) -> CreateCommandOption {
-    CreateCommandOption::new(CommandOptionType::SubCommand, name, desc)
+
+/// Aktions-Auswahl: eine Gruppe = ein Eintrag im Discord-Befehlsmenü (Unterbefehle würden jeweils
+/// als eigener Eintrag erscheinen).
+fn action(desc: &str, required: bool, choices: &[(&str, &str)]) -> CreateCommandOption {
+    let mut o = opt(CommandOptionType::String, "action", desc, required);
+    for (label, value) in choices {
+        o = o.add_string_choice(*label, *value);
+    }
+    o
 }
 
 pub fn definitions() -> Vec<CreateCommand> {
     use CommandOptionType as T;
-    let repeat = || {
-        opt(T::String, "mode", "empty = toggle off/all", false)
-            .add_string_choice("off", "off")
-            .add_string_choice("all", "all")
-            .add_string_choice("single", "single")
-    };
     vec![
         CreateCommand::new("play")
             .description("Spielt einen Song, Link, Datei oder eine Playlist")
-            .add_option(opt(T::String, "query", "Songtitel oder Link (YouTube, SoundCloud, …)", false).set_autocomplete(true))
+            .add_option(opt(T::String, "query", "Songtitel oder Link – kurz warten zeigt YouTube-Treffer zur Auswahl", false).set_autocomplete(true))
             .add_option(opt(T::Attachment, "file", "Audiodatei", false))
             .add_option(opt(T::String, "playlist", "Playlist abspielen (deine oder Server-Playlist)", false).set_autocomplete(true))
             .add_option(opt(T::Boolean, "next", "Als Nächstes spielen (DJ)", false)),
@@ -413,46 +444,59 @@ pub fn definitions() -> Vec<CreateCommand> {
         CreateCommand::new("skip").description("Stimmt fürs Überspringen des aktuellen Songs (eigene Songs sofort)"),
         CreateCommand::new("queue")
             .description("Warteschlange anzeigen und bearbeiten")
-            .add_option(sub("show", "Warteschlange anzeigen").add_sub_option(opt(T::Integer, "page", "Seite", false).min_int_value(1)))
-            .add_option(sub("remove", "Song entfernen (eigene; DJs alle)").add_sub_option(opt(T::String, "position", "Position oder ALL für alle deine Songs", true).set_autocomplete(true)))
-            .add_option(
-                sub("move", "Song verschieben (DJ)")
-                    .add_sub_option(opt(T::Integer, "from", "von Position", true).min_int_value(1))
-                    .add_sub_option(opt(T::Integer, "to", "nach Position", true).min_int_value(1)),
-            )
-            .add_option(sub("shuffle", "Deine Songs mischen"))
-            .add_option(sub("clear", "Warteschlange leeren (DJ)"))
-            .add_option(sub("skipto", "Zu einer Position springen (DJ)").add_sub_option(opt(T::Integer, "position", "Position", true).min_int_value(1)))
-            .add_option(sub("removeuser", "Alle Songs eines Nutzers entfernen (DJ)").add_sub_option(opt(T::User, "user", "Nutzer", true))),
+            .add_option(action(
+                "Was tun? (leer = anzeigen)",
+                false,
+                &[
+                    ("📜 Anzeigen", "show"),
+                    ("🗑 Song entfernen (eigene; DJ alle)", "remove"),
+                    ("🔀 Meine Songs mischen", "shuffle"),
+                    ("↕ Song verschieben (DJ)", "move"),
+                    ("⏭ Zu Position springen (DJ)", "skipto"),
+                    ("👤 Alle Songs eines Nutzers entfernen (DJ)", "removeuser"),
+                    ("🧹 Leeren (DJ)", "clear"),
+                ],
+            ))
+            .add_option(opt(T::String, "position", "Song/Position (Entfernen, Verschieben, Springen) bzw. Seite", false).set_autocomplete(true))
+            .add_option(opt(T::Integer, "to", "Verschieben: nach Position", false).min_int_value(1))
+            .add_option(opt(T::User, "user", "Nutzer (Alle Songs entfernen)", false)),
         CreateCommand::new("player")
-            .description("Player steuern")
-            .add_option(sub("panel", "Player-Panel in diesem Kanal anzeigen"))
-            .add_option(sub("pause", "Pausieren (DJ)"))
-            .add_option(sub("resume", "Fortsetzen (DJ)"))
-            .add_option(sub("stop", "Stoppen und Warteschlange leeren (DJ)"))
-            .add_option(sub("forceskip", "Sofort überspringen (DJ)"))
-            .add_option(sub("seek", "Spulen (DJ oder eigener Song)").add_sub_option(opt(T::String, "time", "[+|-] HH:MM:SS, MM:SS, SS oder 1h2m3s", true)))
-            .add_option(sub("volume", "Lautstärke anzeigen/setzen (DJ)").add_sub_option(opt(T::Integer, "level", "0–150", false).min_int_value(0).max_int_value(150)))
-            .add_option(sub("repeat", "Wiederholen (DJ)").add_sub_option(repeat()))
-            .add_option(sub("autoplay", "Ähnliche Songs automatisch spielen (DJ)").add_sub_option(opt(T::Boolean, "enabled", "an/aus (leer = umschalten)", false))),
+            .description("Player steuern (leer = Player-Panel mit Buttons)")
+            .add_option(action(
+                "Was tun? (leer = Panel anzeigen)",
+                false,
+                &[
+                    ("🎛 Panel anzeigen", "panel"),
+                    ("⏸ Pausieren (DJ)", "pause"),
+                    ("▶ Fortsetzen (DJ)", "resume"),
+                    ("⏭ Sofort überspringen (DJ)", "forceskip"),
+                    ("⏹ Stoppen + Queue leeren (DJ)", "stop"),
+                    ("⏩ Spulen (DJ oder eigener Song)", "seek"),
+                    ("🔊 Lautstärke (DJ)", "volume"),
+                    ("🔁 Wiederholen (DJ)", "repeat"),
+                    ("📻 Autoplay (DJ)", "autoplay"),
+                ],
+            ))
+            .add_option(opt(T::String, "value", "Spulen: 1:30 / +30 · Lautstärke: 0–150 · Wiederholen: off/all/single · Autoplay: an/aus", false).set_autocomplete(true)),
         CreateCommand::new("playlist")
             .description("Deine persönlichen Playlists (und Server-Playlists abspielen)")
-            .add_option(sub("play", "Playlist abspielen").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
-            .add_option(sub("list", "Deine Playlists und die Server-Playlists"))
-            .add_option(sub("show", "Inhalt einer deiner Playlists").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
-            .add_option(sub("create", "Neue Playlist anlegen").add_sub_option(opt(T::String, "name", "Name", true)))
-            .add_option(sub("delete", "Playlist löschen").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
-            .add_option(
-                sub("add", "Song hinzufügen (leer = aktueller Song)")
-                    .add_sub_option(opt(T::String, "name", "Playlist", true).set_autocomplete(true))
-                    .add_sub_option(opt(T::String, "query", "Songtitel oder Link (leer = aktueller Song)", false)),
-            )
-            .add_option(
-                sub("remove", "Song aus Playlist entfernen")
-                    .add_sub_option(opt(T::String, "name", "Playlist", true).set_autocomplete(true))
-                    .add_sub_option(opt(T::Integer, "position", "Position", true).min_int_value(1)),
-            )
-            .add_option(sub("savequeue", "Aktuellen Song + Warteschlange als Playlist speichern").add_sub_option(opt(T::String, "name", "Name", true))),
+            .add_option(action(
+                "Was tun? (leer = Übersicht)",
+                false,
+                &[
+                    ("📂 Übersicht", "list"),
+                    ("▶ Abspielen", "play"),
+                    ("📄 Inhalt anzeigen", "show"),
+                    ("➕ Song hinzufügen (leer = aktueller Song)", "add"),
+                    ("➖ Song entfernen", "remove"),
+                    ("💾 Queue als Playlist speichern", "savequeue"),
+                    ("🆕 Neue Playlist", "create"),
+                    ("🗑 Playlist löschen", "delete"),
+                ],
+            ))
+            .add_option(opt(T::String, "name", "Playlist", false).set_autocomplete(true))
+            .add_option(opt(T::String, "query", "Hinzufügen: Songtitel oder Link (leer = aktueller Song)", false).set_autocomplete(true))
+            .add_option(opt(T::Integer, "position", "Entfernen: Position in der Playlist", false).min_int_value(1)),
         CreateCommand::new("history").description("Zuletzt gespielt – Songs nochmal spielen"),
         CreateCommand::new("lyrics")
             .description("Songtext anzeigen")
@@ -462,45 +506,36 @@ pub fn definitions() -> Vec<CreateCommand> {
         CreateCommand::new("owner")
             .description("Bot-Verwaltung (nur Bot-Owner)")
             .default_member_permissions(Permissions::ADMINISTRATOR)
-            .add_option(sub("autoplaylist", "Standard-Playlist des Servers").add_sub_option(opt(T::String, "name", "Server-Playlist – leer = keine", false).set_autocomplete(true)))
-            .add_option(sub("debug", "Debug-Infos"))
-            .add_option(sub("eval", "rhai-Code ausführen (muss in config aktiviert sein)").add_sub_option(opt(T::String, "code", "Code", true)))
-            .add_option(sub("setavatar", "Avatar setzen").add_sub_option(opt(T::String, "url", "Bild-URL", false)).add_sub_option(opt(T::Attachment, "image", "Bild", false)))
+            .add_option(action(
+                "Was tun?",
+                true,
+                &[
+                    ("🐞 Debug-Infos", "debug"),
+                    ("📃 Standard-Playlist des Servers (name, leer = keine)", "autoplaylist"),
+                    ("📁 Server-Playlists auflisten", "serverplaylist all"),
+                    ("🆕 Server-Playlist anlegen (name)", "serverplaylist make"),
+                    ("➕ An Server-Playlist anhängen (name, value = Links mit |)", "serverplaylist append"),
+                    ("🗑 Server-Playlist löschen (name)", "serverplaylist delete"),
+                    ("🎮 Aktivität setzen (type, value = Titel)", "setgame"),
+                    ("🟢 Status setzen (value)", "setstatus"),
+                    ("✏ Namen setzen (name)", "setname"),
+                    ("🖼 Avatar setzen (value = URL oder image)", "setavatar"),
+                    ("🧪 rhai-Code ausführen (value)", "eval"),
+                    ("⏻ Bot beenden", "shutdown"),
+                ],
+            ))
+            .add_option(opt(T::String, "name", "Server-Playlist bzw. neuer Bot-Name", false).set_autocomplete(true))
+            .add_option(opt(T::String, "value", "Wert (Titel, Status, URL, Links, Code …)", false).set_autocomplete(true))
             .add_option(
-                sub("setgame", "Aktivität setzen")
-                    .add_sub_option(
-                        opt(T::String, "action", "Art", false)
-                            .add_string_choice("playing", "playing")
-                            .add_string_choice("listening", "listening")
-                            .add_string_choice("watching", "watching")
-                            .add_string_choice("streaming", "streaming")
-                            .add_string_choice("competing", "competing"),
-                    )
-                    .add_sub_option(opt(T::String, "title", "Titel (leer = keine)", false))
-                    .add_sub_option(opt(T::String, "url", "Twitch-Name/URL bei streaming", false)),
+                opt(T::String, "type", "Aktivität: Art", false)
+                    .add_string_choice("playing", "playing")
+                    .add_string_choice("listening", "listening")
+                    .add_string_choice("watching", "watching")
+                    .add_string_choice("streaming", "streaming")
+                    .add_string_choice("competing", "competing"),
             )
-            .add_option(sub("setname", "Namen setzen").add_sub_option(opt(T::String, "name", "Name", true)))
-            .add_option(
-                sub("setstatus", "Status setzen").add_sub_option(
-                    opt(T::String, "status", "Status", true)
-                        .add_string_choice("online", "ONLINE")
-                        .add_string_choice("idle", "IDLE")
-                        .add_string_choice("dnd", "DND")
-                        .add_string_choice("invisible", "INVISIBLE"),
-                ),
-            )
-            .add_option(sub("shutdown", "Bot beenden"))
-            .add_option(
-                CreateCommandOption::new(T::SubCommandGroup, "serverplaylist", "Server-Playlists (Textdateien)")
-                    .add_sub_option(sub("make", "Anlegen").add_sub_option(opt(T::String, "name", "Name", true)))
-                    .add_sub_option(sub("delete", "Löschen").add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true)))
-                    .add_sub_option(
-                        sub("append", "Einträge anhängen")
-                            .add_sub_option(opt(T::String, "name", "Name", true).set_autocomplete(true))
-                            .add_sub_option(opt(T::String, "items", "Links oder Titel, getrennt mit |", true)),
-                    )
-                    .add_sub_option(sub("all", "Alle auflisten")),
-            ),
+            .add_option(opt(T::String, "url", "Aktivität streaming: Twitch-Name/URL", false))
+            .add_option(opt(T::Attachment, "image", "Avatar-Bild", false)),
         // Rechtsklick → Apps
         CreateCommand::new(context::PLAY_NAME).kind(CommandType::Message),
         CreateCommand::new(context::QUEUE_NAME).kind(CommandType::Message),
@@ -510,20 +545,20 @@ pub fn definitions() -> Vec<CreateCommand> {
 pub fn help_text() -> String {
     let lines: &[(&str, &str)] = &[
         ("**Musik**", ""),
-        ("/play query:<Titel|Link> [file] [playlist] [next]", "abspielen (next = als Nächstes, DJ)"),
+        ("/play query:<Titel|Link> [file] [playlist] [next]", "abspielen – kurz warten zeigt YouTube-Treffer (next = als Nächstes, DJ)"),
         ("/search query:<…> [source]", "suchen und per Menü auswählen (Mehrfachauswahl)"),
         ("/skip", "Skip-Abstimmung (eigene Songs sofort)"),
-        ("/queue show|remove|move|shuffle|clear|skipto|removeuser", "Warteschlange"),
+        ("/queue [action]", "Warteschlange: anzeigen, entfernen, mischen, verschieben, springen, leeren"),
         ("/history", "zuletzt gespielt, nochmal spielen"),
         ("/lyrics [song]", "Songtext"),
         ("**Player**", ""),
-        ("/player panel", "Player-Panel mit allen Buttons in diesem Kanal"),
-        ("/player pause|resume|stop|forceskip|seek|volume|repeat|autoplay", "Steuerung (DJ)"),
+        ("/player", "Player-Panel mit allen Buttons in diesem Kanal"),
+        ("/player action:… [value]", "Pause, Fortsetzen, Stopp, Skip, Spulen, Lautstärke, Wiederholen, Autoplay (DJ)"),
         ("**Playlists**", ""),
-        ("/playlist play|list|show|create|delete|add|remove|savequeue", "deine Playlists"),
+        ("/playlist [action] [name]", "deine Playlists: abspielen, anzeigen, anlegen, hinzufügen, speichern …"),
         ("**Verwaltung**", ""),
         ("/settings", "Server-Einstellungen mit Auswahlmenüs"),
-        ("/owner …", "Bot-Owner: Avatar, Name, Status, Server-Playlists, Debug, Shutdown"),
+        ("/owner action:…", "Bot-Owner: Avatar, Name, Status, Server-Playlists, Debug, Shutdown"),
         ("**Rechtsklick auf eine Nachricht → Apps**", ""),
         ("▶ Abspielen / ➕ In die Queue", "Links aus der Nachricht abspielen"),
     ];
@@ -552,7 +587,16 @@ pub async fn dispatch(bot: Arc<Bot>, sctx: Context, cmd: CommandInteraction) {
         return;
     }
     let ctx = Ctx::new(bot, sctx, cmd);
-    let sub = ctx.sub();
+    let mut sub = ctx.sub();
+    if sub.is_empty() {
+        sub = match name.as_str() {
+            "queue" => "show",
+            "player" => "panel",
+            "playlist" => "list",
+            _ => "",
+        }
+        .to_string();
+    }
     tracing::info!("/{name} {sub} von {} in Guild {}", ctx.cmd.user.name, ctx.gid);
     match (name.as_str(), sub.as_str()) {
         ("help", _) => {
@@ -579,7 +623,14 @@ pub async fn dispatch(bot: Arc<Bot>, sctx: Context, cmd: CommandInteraction) {
         ("player", "volume") => dj::volume(&ctx).await,
         ("player", "repeat") => dj::repeat(&ctx).await,
         ("player", "autoplay") => dj::autoplay(&ctx).await,
-        ("playlist", _) => playlist::handle(&ctx, &sub).await,
+        ("playlist", _) => {
+            let needs_name = matches!(sub.as_str(), "play" | "show" | "create" | "delete" | "add" | "remove" | "savequeue");
+            if needs_name && ctx.str("name").is_none() {
+                ctx.error("Bitte gib bei `name` an, welche Playlist.").await;
+                return;
+            }
+            playlist::handle(&ctx, &sub).await
+        }
         ("settings", _) => admin::settings(&ctx).await,
         ("owner", _) => {
             if !ctx.is_owner() {

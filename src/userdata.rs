@@ -87,7 +87,7 @@ impl UserPlaylists {
     pub fn add(&self, user: u64, name: &str, tracks: Vec<TrackInfo>) -> Result<usize, String> {
         let len = {
             let mut d = self.data.write();
-            let m = d.get_mut(&user.to_string()).ok_or("Du hast keine Playlists – erst `/playlist create`.")?;
+            let m = d.get_mut(&user.to_string()).ok_or("Du hast keine Playlists – erst `/playlist action:create`.")?;
             let real = find(m, name).map(|(k, _)| k.clone()).ok_or(format!("Playlist `{name}` nicht gefunden."))?;
             let list = m.get_mut(&real).unwrap();
             for t in tracks {

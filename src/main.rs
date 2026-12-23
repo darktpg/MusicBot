@@ -156,13 +156,59 @@ async fn detect_owner(bot: &Arc<Bot>, ctx: &Context) {
     }
 }
 
+/// YouTube-Treffer fürs Autocomplete (Discord gibt uns 3 s). Kurzzeit-Cache, weil Discord beim Tippen
+/// viele Anfragen schickt und beim Zurücklöschen dieselben Begriffe wiederkommen.
+async fn autocomplete_videos(bot: &Arc<Bot>, query: &str) -> Option<Vec<queue::TrackInfo>> {
+    type Cache = Mutex<std::collections::HashMap<String, (Instant, Vec<queue::TrackInfo>)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = query.to_lowercase();
+    if let Some((at, r)) = cache.lock().get(&key) {
+        if at.elapsed() < Duration::from_secs(600) {
+            return Some(r.clone());
+        }
+    }
+    let res = tokio::time::timeout(Duration::from_millis(2300), innertube::search(&bot.http, query, 10)).await.ok()?.ok()?;
+    let mut c = cache.lock();
+    if c.len() > 300 {
+        c.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+        if c.len() > 300 {
+            c.clear();
+        }
+    }
+    c.insert(key, (Instant::now(), res.clone()));
+    Some(res)
+}
+
+/// Auswahl-Eintrag für einen Song: "Titel — Kanal (3:45)", Wert = kurzer Link.
+fn track_choice(prefix: &str, t: &queue::TrackInfo) -> Option<AutocompleteChoice> {
+    let value = match &t.youtube_id {
+        Some(id) => format!("https://youtu.be/{id}"),
+        None => t.url.clone(),
+    };
+    if value.is_empty() || value.len() > 100 {
+        return None;
+    }
+    let mut suffix = String::new();
+    if let Some(a) = t.author.as_deref().filter(|a| !a.is_empty()) {
+        suffix.push_str(&format!(" — {a}"));
+    }
+    if t.duration_ms.is_some() {
+        suffix.push_str(&format!(" ({})", util::format_time(t.duration_ms)));
+    }
+    let room = 100usize.saturating_sub(prefix.chars().count() + suffix.chars().count()).max(20);
+    let name = util::truncate(&format!("{prefix}{}{suffix}", util::truncate(&t.title, room)), 100);
+    Some(AutocompleteChoice::new(name, value))
+}
+
 async fn autocomplete(bot: &Arc<Bot>, ctx: &Context, ac: serenity::all::CommandInteraction) {
     let Some(focused) = ac.data.autocomplete() else { return };
     let value = focused.value.trim().to_string();
     let gid = ac.guild_id.map(|g| g.get()).unwrap_or(0);
     let mut choices: Vec<AutocompleteChoice> = Vec::new();
     let cut = |s: &str| util::truncate(s, 100);
-    let sub = ac.data.options.first().map(|o| o.name.as_str()).unwrap_or("");
+    // gewählte Aktion der gruppierten Befehle (/queue, /player, /playlist, /owner)
+    let action = ac.data.options.iter().find(|o| o.name == "action").and_then(|o| o.value.as_str()).unwrap_or("").to_string();
     let lower = value.to_lowercase();
     let server_lists = |choices: &mut Vec<AutocompleteChoice>, prefix: &str| {
         for n in playlists::names(&bot.playlists_dir()).into_iter().filter(|n| n.to_lowercase().contains(&lower)).take(25) {
@@ -174,13 +220,57 @@ async fn autocomplete(bot: &Arc<Bot>, ctx: &Context, ac: serenity::all::CommandI
             choices.push(AutocompleteChoice::new(cut(&format!("👤 {n} ({c})")), cut(&format!("u:{n}"))));
         }
     };
-    match (ac.data.name.as_str(), sub, focused.name) {
-        ("play" | "search", _, "query") => {
+    let fixed = |choices: &mut Vec<AutocompleteChoice>, items: &[(&str, &str)]| {
+        for (label, v) in items {
+            if lower.is_empty() || label.to_lowercase().contains(&lower) || v.contains(&lower) {
+                choices.push(AutocompleteChoice::new(*label, *v));
+            }
+        }
+    };
+    match (ac.data.name.as_str(), focused.name) {
+        // Songeingabe: echte YouTube-Treffer zur Auswahl. Wer nichts auswählt und abschickt, bekommt
+        // wie bisher die Suche nach dem getippten Text (erster Eintrag = genau dieser Text).
+        ("play", "query") | ("playlist", "query") => {
             if ytdl::looks_like_url(&value) {
                 if value.len() <= 100 {
                     choices.push(AutocompleteChoice::new(cut(&value), value.clone()));
                 }
-            } else if !value.is_empty() {
+            } else if value.is_empty() {
+                // noch nichts getippt → zuletzt gespielt / aktueller Autoplay-Mix
+                let p = bot.player(gid);
+                let pl = p.lock();
+                let mut seen = HashSet::new();
+                let recent = pl.history.iter().map(|q| &q.info).chain(pl.autoplay_pool.iter());
+                for t in recent {
+                    if seen.insert(t.url.clone()) {
+                        let prefix = if pl.history.iter().any(|q| q.info.url == t.url) { "🕘 " } else { "📻 " };
+                        if let Some(c) = track_choice(prefix, t) {
+                            choices.push(c);
+                        }
+                    }
+                    if choices.len() >= 15 {
+                        break;
+                    }
+                }
+            } else {
+                choices.push(AutocompleteChoice::new(cut(&format!("🔎 {value}")), cut(&value)));
+                match autocomplete_videos(bot, &value).await {
+                    Some(res) if !res.is_empty() => {
+                        choices.extend(res.iter().filter_map(|t| track_choice("▶ ", t)));
+                    }
+                    _ => {
+                        for sug in ytdl::youtube_suggestions(&bot.http, &value).await.into_iter().take(10) {
+                            if sug != value {
+                                choices.push(AutocompleteChoice::new(cut(&format!("🔎 {sug}")), cut(&sug)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // /search zeigt danach selbst eine Trefferliste → hier Suchvorschläge (Text)
+        ("search", "query") => {
+            if !value.is_empty() && !ytdl::looks_like_url(&value) {
                 choices.push(AutocompleteChoice::new(cut(&value), cut(&value)));
                 for s in ytdl::youtube_suggestions(&bot.http, &value).await.into_iter().take(10) {
                     if s != value {
@@ -189,14 +279,40 @@ async fn autocomplete(bot: &Arc<Bot>, ctx: &Context, ac: serenity::all::CommandI
                 }
             }
         }
-        ("play", _, "playlist") | ("playlist", "play", "name") => {
+        ("play", "playlist") => {
             own_lists(&mut choices);
             server_lists(&mut choices, "s:");
         }
-        ("playlist", _, "name") => own_lists(&mut choices),
-        ("owner", _, "name") => server_lists(&mut choices, ""),
-        ("queue", "remove", "position") => {
-            choices.push(AutocompleteChoice::new("ALL – all of your songs", "ALL"));
+        ("playlist", "name") => {
+            own_lists(&mut choices);
+            if action == "play" {
+                server_lists(&mut choices, "s:");
+            }
+        }
+        ("owner", "name") => server_lists(&mut choices, ""),
+        ("owner", "value") if action == "setstatus" => {
+            fixed(&mut choices, &[("🟢 Online", "ONLINE"), ("🌙 Abwesend", "IDLE"), ("⛔ Bitte nicht stören", "DND"), ("👻 Unsichtbar", "INVISIBLE")])
+        }
+        ("player", "value") => match action.as_str() {
+            "volume" => {
+                let cur = bot.player(gid).lock().volume;
+                choices.push(AutocompleteChoice::new(format!("Aktuell: {cur}"), cur.to_string()));
+                fixed(&mut choices, &[("25", "25"), ("50", "50"), ("75", "75"), ("100 (normal)", "100"), ("125", "125"), ("150 (max)", "150")]);
+            }
+            "repeat" => fixed(&mut choices, &[("Aus", "off"), ("🔁 Ganze Warteschlange", "all"), ("🔂 Aktueller Song", "single")]),
+            "autoplay" => fixed(&mut choices, &[("An", "an"), ("Aus", "aus")]),
+            "seek" => {
+                if !value.is_empty() {
+                    choices.push(AutocompleteChoice::new(cut(&value), cut(&value)));
+                }
+                fixed(&mut choices, &[("+30 s vor", "+30"), ("−30 s zurück", "-30"), ("+1 min vor", "+1:00"), ("Zum Anfang", "0")]);
+            }
+            _ => {}
+        },
+        ("queue", "position") => {
+            if action == "remove" {
+                choices.push(AutocompleteChoice::new("ALL – alle deine Songs", "ALL"));
+            }
             let p = bot.player(gid);
             let pl = p.lock();
             for (i, t) in pl.queue.list.iter().enumerate() {

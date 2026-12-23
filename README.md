@@ -15,8 +15,10 @@ lokale Netzwerk.
 **In Discord**
 - **Player-Panel** – eine live aktualisierte Nachricht mit aktuellem Song, Fortschritt, den nächsten
   Titeln und Buttons (⏮ ⏯ ⏭ ⏹ 🔀 🔁 🔉 🔊 📜 ⭐ 📻)
-- Slash-Commands: `/play`, `/search`, `/skip`, `/queue …`, `/player …`, `/playlist …`, `/history`,
-  `/lyrics`, `/settings`, `/help` – mit YouTube-Vorschlägen in der Autovervollständigung
+- Nur 11 Slash-Commands: `/play`, `/search`, `/skip`, `/queue`, `/player`, `/playlist`, `/history`,
+  `/lyrics`, `/settings`, `/help`, `/owner` – Unterfunktionen über die Auswahl `action`
+- `/play` zeigt beim Tippen direkt **YouTube-Treffer** (Titel, Kanal, Dauer) zum Auswählen, ohne Eingabe
+  die zuletzt gespielten Songs
 - Rechtsklick auf eine Nachricht → Apps → „▶ Abspielen“ / „➕ In die Queue“
 - **Autoplay** ähnlicher Songs (YouTube-Mix) mit Vorschau „Als Nächstes“ und „Anderer Vorschlag“
 - Verlauf mit „nochmal spielen“, persönliche Playlists pro Nutzer, ⭐ Song per DM speichern

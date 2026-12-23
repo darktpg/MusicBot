@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.2.0 – 2026-12-23
+Aufgeräumte Befehle, YouTube-Treffer direkt in `/play`.
+
+- **Nur noch 11 Befehle im Discord-Menü statt ~45 Einträgen.** Discord listete jeden Unterbefehl
+  (`/queue show`, `/queue remove`, `/player pause` …) einzeln. `/queue`, `/player`, `/playlist` und `/owner`
+  sind jetzt je **ein** Befehl mit der Auswahl `action`; alle Funktionen bleiben erhalten.
+  - `/queue` → Warteschlange, `/player` → Player-Panel, `/playlist` → Übersicht (ohne `action`).
+  - `/player action:… value:…` schlägt passende Werte vor (Lautstärke, Wiederholen, Autoplay an/aus, ±30 s).
+  - `/queue` `position` zeigt die Songs der Warteschlange zur Auswahl.
+- **`/play`: YouTube-Treffer beim Tippen.** Kurz warten → die Liste über dem Chatfeld zeigt echte Videos
+  (Titel — Kanal (Dauer)), auswählen spielt genau dieses Video. Einfach abschicken sucht wie bisher.
+  Ohne Eingabe: zuletzt gespielte Songs und der aktuelle Autoplay-Mix statt „Keine Optionen“.
+  Gilt auch für `/playlist action:add query:`.
+
 ## v2.1.1 – 2026-12-23
 Repo öffentlich vorbereitet.
 - Neues README (Features, Installation, Discord-Setup, Konfiguration, Bauen aus dem Quellcode).

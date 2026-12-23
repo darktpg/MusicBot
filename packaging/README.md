@@ -28,7 +28,7 @@ Einstellungen, Token, Playlists und Cookies bleiben in beiden Fällen erhalten.
 ## Benutzung in Discord
 
 `/play query:<Songname oder Link>` – danach alles über das **Player-Panel** (Buttons unter der Nachricht).
-Außerdem: `/search` (Auswahlmenü), `/queue …`, `/player …`, `/playlist …` (eigene Playlists), `/history`,
+Außerdem: `/search` (Auswahlmenü), `/queue`, `/player`, `/playlist` (eigene Playlists; Unterfunktionen über `action`), `/history`,
 `/lyrics`, `/settings`, Rechtsklick auf eine Nachricht → Apps → „▶ Abspielen“. `/help` zeigt alles.
 
 ## Wenn YouTube nicht geht
